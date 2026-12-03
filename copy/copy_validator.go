@@ -528,8 +528,10 @@ func NewIncrementalValidator(flags *pflag.FlagSet) *IncrementalValidator {
 // Validate implements the Validator interface
 func (v *IncrementalValidator) Validate() error {
 	if !flagBoolOrFalse(v.flags, option.INCREMENTAL) {
-		if v.flags.Lookup(option.INCREMENTAL_STATE_DIR) != nil && v.flags.Changed(option.INCREMENTAL_STATE_DIR) {
-			return &ValidationError{"Option \"incremental-state-dir\" requires option \"incremental\""}
+		for _, name := range []string{option.INCREMENTAL_STATE_DIR, option.INCREMENTAL_STRICT} {
+			if v.flags.Lookup(name) != nil && v.flags.Changed(name) {
+				return &ValidationError{fmt.Sprintf("Option \"%s\" requires option \"incremental\"", name)}
+			}
 		}
 		return nil
 	}

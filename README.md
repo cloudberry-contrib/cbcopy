@@ -215,11 +215,20 @@ How it works:
     every segment (cbcopy executes `CHECKPOINT` on the source first so that
     committed changes reach the data files);
   - append-optimized row/column tables: the sum of `modcount` of all segment
-    files plus the time of the last `CREATE`/`ALTER`/`TRUNCATE`.
+    files;
+
+  plus, for both, the time of the last `CREATE`/`ALTER`/`TRUNCATE`, so that a
+  DDL that changes the content without rewriting the table (e.g.
+  `ADD COLUMN ... DEFAULT`) is detected as well.
 
   Tables with other storage types (or whose signature can't be determined)
   are always copied, as are unlogged heap tables (`CHECKPOINT` does not
   flush their buffers). Heap tables need GPDB 6 or later, or Cloudberry.
+  cbcopy logs how many tables have a signature and why the others don't. If
+  the signature of a table can't be captured because of an error (e.g.
+  missing privileges), the table is copied and a warning is logged; with
+  `--incremental-strict` cbcopy fails instead, before copying the tables of
+  that database (databases processed earlier in the same run are already copied).
 - A table is skipped only if its signature and the relfilenode of its
   destination table are the same as recorded after its last successful copy,
   so a destination table that was truncated or recreated in the meantime is
@@ -237,6 +246,18 @@ How it works:
   table (e.g. via `--dest-table`), because copying one of them would truncate
   the rows of the others.
 - The skipped tables are listed in `$HOME/gpAdminLogs/cbcopy_unchanged_$timestamp`.
+- Since only data is copied, new source tables must be created on the
+  destination first (e.g. with `--metadata-only`); cbcopy warns about
+  destination tables that don't exist before it starts copying. Source tables
+  copied by an earlier run that no longer exist are reported as well, because
+  their destination tables still contain the data of the last copy (cbcopy
+  does not drop or truncate them).
+- After the data copy, the values of the sequences are synchronized: the
+  sequences owned by or used in column defaults of the copied tables, and in
+  `--full`/`--dbname`/`--schema` mode all sequences of the copied schemas.
+  Each sequence is set to the current value of its source sequence. A
+  sequence that is missing on the destination or can't be synchronized is
+  logged as an error and makes cbcopy exit with a non-zero code.
 - Tables written by a concurrent transaction while the signatures are captured
   are copied, and copied again in the next run. A heap table may also be
   copied one extra time after a change, because reading it sets hint bits
@@ -410,6 +431,7 @@ Flags:
       --include-table-file string        Copy only the specified table(s) listed in the file, The line format is "dbname.schema.table"
       --incremental                      Only copy tables whose data changed since the last incremental copy (implies --data-only and --truncate)
       --incremental-state-dir string     Directory of the state files used by --incremental (default: $HOME/gpAdminLogs)
+      --incremental-strict               With --incremental, fail if the change signature of a table can't be captured because of an error, instead of copying the table
       --metadata-jobs int                The maximum number of metadata restore tasks, valid values are between 1 and 512 (default 2)
       --metadata-only                    Only copy metadata, do not copy data
       --on-segment-threshold int         Copy between Coordinators directly, if the table has smaller or same number of rows (default 1000000)

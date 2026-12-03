@@ -73,6 +73,8 @@ type incrementalStateEntry struct {
 	SrcSignature    string `json:"sig"`
 	DestRelfilenode string `json:"dest_relfilenode"`
 	CopiedAt        string `json:"copied_at"`
+	// Deleted marks a record that removes the pair from the state
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 func incrementalKey(srcFQN, destFQN string) string {
@@ -192,6 +194,10 @@ func OpenIncrementalState(path string) (s *IncrementalState, err error) {
 				continue
 			}
 			// later lines override earlier ones
+			if e.Deleted {
+				delete(s.entries, incrementalKey(e.SrcTable, e.DestTable))
+				continue
+			}
 			s.entries[incrementalKey(e.SrcTable, e.DestTable)] = e
 		}
 		serr := scanner.Err()
@@ -230,12 +236,44 @@ func (s *IncrementalState) Len() int {
 	return len(s.entries)
 }
 
+// Entries returns a copy of all recorded entries, sorted by source and
+// destination table.
+func (s *IncrementalState) Entries() []incrementalStateEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]incrementalStateEntry, 0, len(s.entries))
+	for _, e := range s.entries {
+		result = append(result, e)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return incrementalKey(result[i].SrcTable, result[i].DestTable) < incrementalKey(result[j].SrcTable, result[j].DestTable)
+	})
+	return result
+}
+
 // Record stores the entry and appends it to the state file.
 func (s *IncrementalState) Record(e incrementalStateEntry) error {
 	e.Version = incrementalStateVersion
+	e.Deleted = false
 	if e.CopiedAt == "" {
 		e.CopiedAt = time.Now().Format(time.RFC3339)
 	}
+	return s.write(e)
+}
+
+// Delete removes the record of a table pair and appends a deletion record to
+// the state file.
+func (s *IncrementalState) Delete(srcFQN, destFQN string) error {
+	return s.write(incrementalStateEntry{
+		Version:   incrementalStateVersion,
+		SrcTable:  srcFQN,
+		DestTable: destFQN,
+		CopiedAt:  time.Now().Format(time.RFC3339),
+		Deleted:   true,
+	})
+}
+
+func (s *IncrementalState) write(e incrementalStateEntry) error {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return err
@@ -243,7 +281,11 @@ func (s *IncrementalState) Record(e incrementalStateEntry) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.entries[incrementalKey(e.SrcTable, e.DestTable)] = e
+	if e.Deleted {
+		delete(s.entries, incrementalKey(e.SrcTable, e.DestTable))
+	} else {
+		s.entries[incrementalKey(e.SrcTable, e.DestTable)] = e
+	}
 	if s.appendF == nil {
 		return fmt.Errorf("incremental state file %s is closed", s.path)
 	}
@@ -323,6 +365,7 @@ type relationInfo struct {
 	Schema      string
 	Name        string
 	Oid         int64
+	Relkind     string
 	Relfilenode int64
 	Storage     string
 	SegTable    string
@@ -349,6 +392,61 @@ type aoStat struct {
 	Modcount int64
 }
 
+// detectStatus tells why a source table has no change signature. Tables
+// without a signature are always copied.
+type detectStatus int
+
+const (
+	// the storage type, persistence or database version doesn't support
+	// change detection
+	detectUnsupported detectStatus = iota + 1
+	// the table was written by another session while the signature was
+	// captured
+	detectBusy
+	// the signature couldn't be captured because of an error
+	detectFailed
+)
+
+// sourceSignatures is the result of collectSourceSignatures.
+type sourceSignatures struct {
+	// table FQN -> signature
+	sigs map[string]string
+	// table FQN -> reason why the table has no signature
+	undetected map[string]detectStatus
+	// FQNs of all tables of the source database, nil if unknown
+	existing map[string]bool
+}
+
+func newSourceSignatures() *sourceSignatures {
+	return &sourceSignatures{
+		sigs:       make(map[string]string),
+		undetected: make(map[string]detectStatus),
+	}
+}
+
+func (s *sourceSignatures) set(fqn, sig string) {
+	s.sigs[fqn] = sig
+	delete(s.undetected, fqn)
+}
+
+func (s *sourceSignatures) fail(fqn string, status detectStatus) {
+	delete(s.sigs, fqn)
+	s.undetected[fqn] = status
+}
+
+// byStatus returns the sorted FQNs of the tables without signature that have
+// the given status.
+func (s *sourceSignatures) byStatus(status detectStatus) []string {
+	result := make([]string, 0)
+	for fqn, st := range s.undetected {
+		if st == status {
+			result = append(result, fqn)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
 // IncrementalTracker decides which table pairs have to be copied in an
 // incremental run and records the pairs that have been copied successfully.
 type IncrementalTracker struct {
@@ -356,16 +454,24 @@ type IncrementalTracker struct {
 
 	// source table FQN -> signature captured before the copy ("" = unknown)
 	srcSignatures map[string]string
+	// FQNs of all tables of the source database, nil if unknown
+	srcExisting map[string]bool
 	// destination table FQN -> relfilenode at the start of the run
 	destRelfilenodes map[string]string
+	// FQNs of all tables of the destination database, nil if unknown
+	destExisting map[string]bool
+	// sequences whose values are synchronized after the data copy
+	sequences []sequencePair
 
 	unchanged []string
 }
 
 // NewIncrementalTracker captures the signatures of the source tables and the
-// relfilenodes of the destination tables.
+// relfilenodes of the destination tables. With strict set, it returns an
+// error if the signature of any table couldn't be captured because of an
+// error (the tracker is returned anyway).
 func NewIncrementalTracker(state *IncrementalState, srcConn, destConn *dbconn.DBConn,
-	srcTables, destTables []option.Table) *IncrementalTracker {
+	srcTables, destTables []option.Table, strict bool) (*IncrementalTracker, error) {
 	t := &IncrementalTracker{
 		state:            state,
 		srcSignatures:    make(map[string]string),
@@ -373,17 +479,53 @@ func NewIncrementalTracker(state *IncrementalState, srcConn, destConn *dbconn.DB
 	}
 
 	if len(srcTables) == 0 {
-		return t
+		return t, nil
 	}
 
 	gplog.Info("[incremental] Collecting change signatures of %v source tables in database \"%v\"...",
 		len(srcTables), srcConn.DBName)
 	start := time.Now()
-	t.srcSignatures = collectSourceSignatures(srcConn, srcTables)
-	t.destRelfilenodes = collectDestRelfilenodes(destConn)
+	sigs := collectSourceSignatures(srcConn, srcTables)
+	t.srcSignatures = sigs.sigs
+	t.srcExisting = sigs.existing
+	t.destRelfilenodes, t.destExisting = collectDestRelations(destConn)
 	gplog.Info("[incremental] Finished collecting change signatures, elapsed time: %v", time.Since(start))
 
-	return t
+	return t, reportDetection(sigs, len(srcTables), strict)
+}
+
+// reportDetection logs how many tables have a change signature and why the
+// others don't. With strict set, it returns an error if the signature of any
+// table couldn't be captured because of an error.
+func reportDetection(sigs *sourceSignatures, total int, strict bool) error {
+	unsupported := sigs.byStatus(detectUnsupported)
+	busy := sigs.byStatus(detectBusy)
+	failed := sigs.byStatus(detectFailed)
+
+	gplog.Info("[incremental] Change detection: %v of %v tables have a change signature, "+
+		"%v tables without change detection support, %v tables written during the capture, %v tables failed; "+
+		"tables without a change signature are copied", len(sigs.sigs), total, len(unsupported), len(busy), len(failed))
+	if len(busy) > 0 {
+		gplog.Verbose("[incremental] Tables written during the capture: %v", strings.Join(busy, ", "))
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+
+	gplog.Warn("[incremental] Failed to capture the change signature of %v tables, they will always be copied "+
+		"(see the warnings above, e.g. missing superuser privileges): %v", len(failed), abbreviateList(failed, 20))
+	if strict {
+		return fmt.Errorf("option --%v is specified, but the change signature of %v tables could not be captured: %v",
+			option.INCREMENTAL_STRICT, len(failed), abbreviateList(failed, 20))
+	}
+	return nil
+}
+
+func abbreviateList(items []string, max int) string {
+	if len(items) <= max {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%v, ... (%v more)", strings.Join(items[:max], ", "), len(items)-max)
 }
 
 // CheckDuplicateDestTables returns an error if several source tables are
@@ -408,6 +550,49 @@ func CheckDuplicateDestTables(src, dst []option.Table) error {
 			"but several source tables are copied into the same destination table: %v", strings.Join(dups, ", "))
 	}
 	return nil
+}
+
+// MissingDestTables returns the pairs ("src => dest") whose destination table
+// doesn't exist, e.g. because the source table was created after the table
+// definitions were copied. Their copy is bound to fail.
+func (t *IncrementalTracker) MissingDestTables(src, dst []option.Table) []string {
+	result := make([]string, 0)
+	if t.destExisting == nil {
+		return result
+	}
+	for i := range dst {
+		destFQN := dst[i].Schema + "." + dst[i].Name
+		if !t.destExisting[destFQN] {
+			result = append(result, src[i].Schema+"."+src[i].Name+" => "+destFQN)
+		}
+	}
+	return result
+}
+
+// CheckOrphans looks for recorded pairs whose source table no longer exists.
+// If the destination table doesn't exist either, the record is removed;
+// otherwise the pair is returned ("src => dest"), because the destination
+// table still contains the data of the last copy.
+func (t *IncrementalTracker) CheckOrphans() []string {
+	result := make([]string, 0)
+	if t.state == nil || t.srcExisting == nil {
+		return result
+	}
+	for _, e := range t.state.Entries() {
+		if t.srcExisting[e.SrcTable] {
+			continue
+		}
+		if t.destExisting != nil && !t.destExisting[e.DestTable] {
+			gplog.Verbose("[incremental] Tables \"%v\" and \"%v\" no longer exist, removing their record from the state file",
+				e.SrcTable, e.DestTable)
+			if err := t.state.Delete(e.SrcTable, e.DestTable); err != nil {
+				gplog.Warn("[incremental] Failed to remove the record of table \"%v\" from the state file: %v", e.SrcTable, err)
+			}
+			continue
+		}
+		result = append(result, e.SrcTable+" => "+e.DestTable)
+	}
+	return result
 }
 
 // Filter drops the unchanged pairs from the parallel src/dest arrays.
@@ -494,82 +679,98 @@ func queryDestRelfilenode(conn *dbconn.DBConn, workerID int, destFQN string) (st
 	return strconv.FormatInt(results[0], 10), nil
 }
 
-func collectDestRelfilenodes(conn *dbconn.DBConn) map[string]string {
+// collectDestRelations returns the relfilenodes of the regular tables and the
+// FQNs of all tables of the destination database. The latter is nil if the
+// query failed.
+func collectDestRelations(conn *dbconn.DBConn) (map[string]string, map[string]bool) {
 	query := `
-	SELECT quote_ident(n.nspname) AS schema, quote_ident(c.relname) AS name, c.relfilenode::bigint AS relfilenode
+	SELECT quote_ident(n.nspname) AS schema, quote_ident(c.relname) AS name,
+		c.relkind::text AS relkind, c.relfilenode::bigint AS relfilenode
 	FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
-	WHERE c.relkind = 'r'
+	WHERE c.relkind IN ('r', 'p', 'f')
 		AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_aoseg', 'pg_toast', 'gp_toolkit', 'pg_bitmapindex')
 		AND n.nspname NOT LIKE 'pg_temp_%'`
 	rows := make([]struct {
 		Schema      string
 		Name        string
+		Relkind     string
 		Relfilenode int64
 	}, 0)
-	result := make(map[string]string)
+	relfilenodes := make(map[string]string)
 	if err := conn.Select(&rows, query); err != nil {
-		gplog.Warn("[incremental] Failed to get relfilenodes of destination tables: %v, all tables will be copied", err)
-		return result
+		gplog.Warn("[incremental] Failed to get the tables of the destination database: %v, all tables will be copied", err)
+		return relfilenodes, nil
 	}
+	existing := make(map[string]bool, len(rows))
 	for _, r := range rows {
-		result[r.Schema+"."+r.Name] = strconv.FormatInt(r.Relfilenode, 10)
+		fqn := r.Schema + "." + r.Name
+		existing[fqn] = true
+		if r.Relkind == "r" {
+			relfilenodes[fqn] = strconv.FormatInt(r.Relfilenode, 10)
+		}
 	}
-	return result
+	return relfilenodes, existing
 }
 
 func isGPDBBefore(conn *dbconn.DBConn, version string) bool {
 	return conn.Version.IsGPDB() && conn.Version.Before(version)
 }
 
-// collectSourceSignatures returns a signature for every table in tables. An
-// empty signature means that changes can't be detected for that table.
-func collectSourceSignatures(conn *dbconn.DBConn, tables []option.Table) map[string]string {
+// collectSourceSignatures returns a signature for every table in tables that
+// supports change detection, and the reason for every table that has none.
+func collectSourceSignatures(conn *dbconn.DBConn, tables []option.Table) *sourceSignatures {
+	result := newSourceSignatures()
 	wanted := make(map[string]bool, len(tables))
 	for _, t := range tables {
 		wanted[t.Schema+"."+t.Name] = true
 	}
 
-	signatures := make(map[string]string, len(tables))
-
 	rels, err := getRelationInfos(conn)
 	if err != nil {
 		gplog.Warn("[incremental] Failed to get table information on source database: %v, all tables will be copied", err)
-		return signatures
+		for fqn := range wanted {
+			result.fail(fqn, detectFailed)
+		}
+		return result
 	}
 
+	result.existing = make(map[string]bool, len(rels))
 	heapRels := make([]relationInfo, 0)
 	aoRels := make([]relationInfo, 0)
-	unsupported := 0
 	for _, r := range rels {
 		fqn := r.Schema + "." + r.Name
+		result.existing[fqn] = true
 		if !wanted[fqn] {
 			continue
 		}
 		switch {
+		case r.Relkind != "r":
+			result.fail(fqn, detectUnsupported)
+			gplog.Verbose("[incremental] Relation \"%v\" is not a regular table, change detection is not supported, it will always be copied", fqn)
 		case r.Storage == storageHeap && r.Persistence != "p":
 			// CHECKPOINT doesn't flush buffers of unlogged tables, so the
 			// mtime of their files can't be used to detect changes.
-			unsupported++
+			result.fail(fqn, detectUnsupported)
 			gplog.Verbose("[incremental] Table \"%v\" is not a permanent table, change detection is not supported, it will always be copied", fqn)
 		case r.Storage == storageHeap:
 			heapRels = append(heapRels, r)
 		case r.Storage == storageAORow || r.Storage == storageAOColumn:
 			aoRels = append(aoRels, r)
 		default:
-			unsupported++
+			result.fail(fqn, detectUnsupported)
 			gplog.Verbose("[incremental] Table \"%v\" uses storage \"%v\", change detection is not supported, it will always be copied", fqn, r.Storage)
 		}
 	}
-	if unsupported > 0 {
-		gplog.Info("[incremental] %v tables use a storage type without change detection support, they will always be copied", unsupported)
+	for fqn := range wanted {
+		if !result.existing[fqn] {
+			// e.g. dropped after the list of tables was retrieved
+			result.fail(fqn, detectFailed)
+			gplog.Verbose("[incremental] Table \"%v\" was not found on the source database", fqn)
+		}
 	}
 
-	for k, v := range collectHeapSignatures(conn, heapRels) {
-		signatures[k] = v
-	}
-	for k, v := range collectAOSignatures(conn, aoRels) {
-		signatures[k] = v
-	}
+	collectHeapSignatures(conn, heapRels, result)
+	collectAOSignatures(conn, aoRels, result)
 
 	// A table written by an in-progress transaction may already have its
 	// pages flushed (so its mtime won't change again) although the change is
@@ -578,19 +779,22 @@ func collectSourceSignatures(conn *dbconn.DBConn, tables []option.Table) map[str
 	if err != nil {
 		gplog.Warn("[incremental] Failed to check locks on source database: %v, all heap tables will be copied", err)
 		for _, r := range heapRels {
-			delete(signatures, r.Schema+"."+r.Name)
+			fqn := r.Schema + "." + r.Name
+			if _, ok := result.sigs[fqn]; ok {
+				result.fail(fqn, detectFailed)
+			}
 		}
 	} else {
 		for _, r := range append(heapRels, aoRels...) {
-			if locked[r.Oid] {
-				fqn := r.Schema + "." + r.Name
+			fqn := r.Schema + "." + r.Name
+			if _, ok := result.sigs[fqn]; ok && locked[r.Oid] {
 				gplog.Verbose("[incremental] Table \"%v\" is being written by another session, it will be copied again in the next run", fqn)
-				delete(signatures, fqn)
+				result.fail(fqn, detectBusy)
 			}
 		}
 	}
 
-	return signatures
+	return result
 }
 
 func getRelationInfos(conn *dbconn.DBConn) ([]relationInfo, error) {
@@ -613,6 +817,7 @@ func getRelationInfos(conn *dbconn.DBConn) ([]relationInfo, error) {
 	SELECT quote_ident(n.nspname) AS schema,
 		quote_ident(c.relname) AS name,
 		c.oid::bigint AS oid,
+		c.relkind::text AS relkind,
 		c.relfilenode::bigint AS relfilenode,
 		%s AS storage,
 		COALESCE('pg_aoseg.' || quote_ident(sc.relname), '') AS segtable,
@@ -625,7 +830,7 @@ func getRelationInfos(conn *dbconn.DBConn) ([]relationInfo, error) {
 		LEFT JOIN pg_class sc ON sc.oid = ao.segrelid
 		LEFT JOIN (SELECT objid, max(statime) AS statime FROM pg_stat_last_operation
 			WHERE staactionname IN ('CREATE', 'ALTER', 'TRUNCATE') GROUP BY objid) lo ON lo.objid = c.oid
-	WHERE c.relkind = 'r'
+	WHERE c.relkind IN ('r', 'p', 'f')
 		AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_aoseg', 'pg_toast', 'gp_toolkit', 'pg_bitmapindex')
 		AND n.nspname NOT LIKE 'pg_temp_%%'`, storageExpr, persistenceExpr, amJoin)
 
@@ -705,31 +910,91 @@ func checkpointSource(conn *dbconn.DBConn) error {
 	return nil
 }
 
-func collectHeapSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]string {
-	result := make(map[string]string)
-	if len(rels) == 0 {
-		return result
-	}
-
-	if isGPDBBefore(conn, "6") {
-		gplog.Warn("[incremental] Change detection of heap tables requires GPDB 6 or later, %v heap tables will always be copied", len(rels))
-		return result
-	}
-
-	if err := checkpointSource(conn); err != nil {
-		gplog.Warn("[incremental] Failed to execute CHECKPOINT on source cluster: %v, %v heap tables will always be copied", err, len(rels))
-		return result
-	}
-
-	segSize := getRelSegmentSize(conn)
-
-	for start := 0; start < len(rels); start += incrementalHeapBatchSize {
-		end := start + incrementalHeapBatchSize
+// collectInBatches runs query for rels in batches of batchSize. If the query
+// of a batch fails, the tables of the batch are retried one by one, so that a
+// single problematic table doesn't affect the change detection of the other
+// tables. The tables that still fail are marked as failed in out. If every
+// table of a batch fails on its own as well, the error is assumed not to be
+// specific to a table (e.g. missing privileges) and the remaining tables are
+// marked as failed without querying them.
+func collectInBatches[T any](kind string, rels []relationInfo, batchSize int, out *sourceSignatures,
+	query func([]relationInfo) ([]T, error), build func([]relationInfo, []T)) {
+	for start := 0; start < len(rels); start += batchSize {
+		end := start + batchSize
 		if end > len(rels) {
 			end = len(rels)
 		}
 		batch := rels[start:end]
 
+		stats, err := query(batch)
+		if err == nil {
+			build(batch, stats)
+			continue
+		}
+		if len(batch) > 1 {
+			gplog.Verbose("[incremental] Failed to collect the change information of %v %v tables: %v, retrying table by table",
+				len(batch), kind, err)
+		}
+
+		failed := 0
+		var firstErr error
+		for i := range batch {
+			one := batch[i : i+1]
+			if len(batch) > 1 {
+				stats, err = query(one)
+			}
+			if err != nil {
+				fqn := one[0].Schema + "." + one[0].Name
+				gplog.Verbose("[incremental] Failed to collect the change information of %v table \"%v\": %v", kind, fqn, err)
+				out.fail(fqn, detectFailed)
+				if firstErr == nil {
+					firstErr = err
+				}
+				failed++
+				continue
+			}
+			build(one, stats)
+		}
+		if failed > 1 && failed == len(batch) {
+			for _, r := range rels[end:] {
+				out.fail(r.Schema+"."+r.Name, detectFailed)
+			}
+			gplog.Warn("[incremental] Failed to collect the change information of %v %v tables: %v, "+
+				"the error doesn't seem to be specific to a table, all %v %v tables from here on will always be copied",
+				failed, kind, firstErr, len(rels)-start, kind)
+			return
+		}
+		if failed > 0 {
+			gplog.Warn("[incremental] Failed to collect the change information of %v %v tables: %v, they will always be copied",
+				failed, kind, firstErr)
+		}
+	}
+}
+
+func collectHeapSignatures(conn *dbconn.DBConn, rels []relationInfo, out *sourceSignatures) {
+	if len(rels) == 0 {
+		return
+	}
+
+	if isGPDBBefore(conn, "6") {
+		gplog.Warn("[incremental] Change detection of heap tables requires GPDB 6 or later, %v heap tables will always be copied", len(rels))
+		for _, r := range rels {
+			out.fail(r.Schema+"."+r.Name, detectUnsupported)
+		}
+		return
+	}
+
+	if err := checkpointSource(conn); err != nil {
+		gplog.Warn("[incremental] Failed to execute CHECKPOINT on source cluster: %v, %v heap tables will always be copied", err, len(rels))
+		for _, r := range rels {
+			out.fail(r.Schema+"."+r.Name, detectFailed)
+		}
+		return
+	}
+
+	segSize := getRelSegmentSize(conn)
+
+	query := func(batch []relationInfo) ([]heapSegmentStat, error) {
 		oids := make([]string, 0, len(batch))
 		for _, r := range batch {
 			oids = append(oids, strconv.FormatInt(r.Oid, 10))
@@ -750,7 +1015,7 @@ func collectHeapSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]
 		// gp_execution_segment() is therefore evaluated next to every
 		// pg_stat_file() call and checked against gp_segment_id by
 		// buildHeapSignatures.
-		query := fmt.Sprintf(`
+		q := fmt.Sprintf(`
 		SELECT gp_execution_segment() AS execseg,
 			floor(extract(epoch FROM clock_timestamp()))::bigint AS nowsec,
 			c.oid::bigint AS oid,
@@ -765,36 +1030,34 @@ func collectHeapSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]
 		FROM gp_dist_random('pg_class') c
 		WHERE c.oid IN (%s)`, segSize, strings.Join(oids, ","))
 
-		gplog.Debug("[incremental] collectHeapSignatures, query is %v", query)
+		gplog.Debug("[incremental] collectHeapSignatures, query is %v", q)
 		stats := make([]heapSegmentStat, 0)
-		if err := conn.Select(&stats, query); err != nil {
-			gplog.Warn("[incremental] Failed to collect file information of heap tables: %v, %v heap tables will always be copied", err, len(batch))
-			continue
-		}
-
-		for k, v := range buildHeapSignatures(batch, stats, segSize) {
-			result[k] = v
-		}
+		err := conn.Select(&stats, q)
+		return stats, err
 	}
 
-	return result
+	collectInBatches("heap", rels, incrementalHeapBatchSize, out, query,
+		func(batch []relationInfo, stats []heapSegmentStat) {
+			buildHeapSignatures(batch, stats, segSize, out)
+		})
 }
 
 // buildHeapSignatures turns the per-segment file information into one
 // signature per table. Tables with an unstable, incomplete or untrustworthy
-// signature are left out.
-func buildHeapSignatures(rels []relationInfo, stats []heapSegmentStat, segSize int64) map[string]string {
+// signature are marked as busy or failed.
+func buildHeapSignatures(rels []relationInfo, stats []heapSegmentStat, segSize int64, out *sourceSignatures) {
 	perOid := make(map[int64][]heapSegmentStat)
 	for _, s := range stats {
 		perOid[s.Oid] = append(perOid[s.Oid], s)
 	}
 
-	result := make(map[string]string)
 	wrongPlace := 0
 	for _, r := range rels {
 		fqn := r.Schema + "." + r.Name
 		segs := perOid[r.Oid]
 		if len(segs) == 0 {
+			gplog.Verbose("[incremental] No file information of heap table \"%v\", it will always be copied", fqn)
+			out.fail(fqn, detectFailed)
 			continue
 		}
 		sort.Slice(segs, func(i, j int) bool { return segs[i].SegId < segs[j].SegId })
@@ -802,12 +1065,13 @@ func buildHeapSignatures(rels []relationInfo, stats []heapSegmentStat, segSize i
 		ok := true
 		parts := make([]string, 0, len(segs))
 		for _, s := range segs {
-			files, reason := parseHeapFiles(s, segSize)
+			files, reason, status := parseHeapFiles(s, segSize)
 			if reason != "" {
 				if reason == heapFilesWrongSegment {
 					wrongPlace++
 				}
 				gplog.Verbose("[incremental] Heap table \"%v\" on segment %v: %v, it will always be copied", fqn, s.SegId, reason)
+				out.fail(fqn, status)
 				ok = false
 				break
 			}
@@ -817,26 +1081,28 @@ func buildHeapSignatures(rels []relationInfo, stats []heapSegmentStat, segSize i
 			continue
 		}
 
-		result[fqn] = fmt.Sprintf("heap|%d|%s", r.Relfilenode, strings.Join(parts, ";"))
+		// The time of the last DDL is part of the signature, because some
+		// DDL (e.g. ADD COLUMN with a default) changes the content of the
+		// table without touching its data files.
+		out.set(fqn, fmt.Sprintf("heap|%d|%s|%s", r.Relfilenode, r.LastDDL, strings.Join(parts, ";")))
 	}
 	if wrongPlace > 0 {
 		gplog.Warn("[incremental] The file information of %v heap tables was not collected on their segments, "+
 			"these tables will always be copied", wrongPlace)
 	}
-	return result
 }
 
 const heapFilesWrongSegment = "file information was not collected on the segment itself"
 
 // parseHeapFiles validates the file list of one segment of a heap table and
 // returns it as "<file no>@<mtime>,...". A non-empty reason means the
-// information can't be used for change detection.
-func parseHeapFiles(s heapSegmentStat, segSize int64) (string, string) {
+// information can't be used for change detection, status tells why.
+func parseHeapFiles(s heapSegmentStat, segSize int64) (string, string, detectStatus) {
 	if s.ExecSeg != s.SegId {
-		return "", heapFilesWrongSegment
+		return "", heapFilesWrongSegment, detectFailed
 	}
 	if s.Files == "" {
-		return "", "no data file information"
+		return "", "no data file information", detectFailed
 	}
 
 	expected := int64(1)
@@ -846,7 +1112,7 @@ func parseHeapFiles(s heapSegmentStat, segSize int64) (string, string) {
 
 	entries := strings.Split(s.Files, ",")
 	if int64(len(entries)) != expected {
-		return "", fmt.Sprintf("expected %d data files, got %d", expected, len(entries))
+		return "", fmt.Sprintf("expected %d data files, got %d", expected, len(entries)), detectFailed
 	}
 
 	files := make([]string, 0, len(entries))
@@ -854,31 +1120,30 @@ func parseHeapFiles(s heapSegmentStat, segSize int64) (string, string) {
 		colon := strings.Index(f, ":")
 		at := strings.LastIndex(f, "@")
 		if colon < 0 || at < colon {
-			return "", fmt.Sprintf("malformed file information %q", f)
+			return "", fmt.Sprintf("malformed file information %q", f), detectFailed
 		}
 		execSeg, err1 := strconv.Atoi(f[:colon])
 		fileNo, err2 := strconv.Atoi(f[colon+1 : at])
 		mtime, err3 := strconv.ParseInt(f[at+1:], 10, 64)
 		if err1 != nil || err2 != nil || err3 != nil || fileNo != i {
-			return "", fmt.Sprintf("malformed file information %q", f)
+			return "", fmt.Sprintf("malformed file information %q", f), detectFailed
 		}
 		if execSeg != s.SegId {
-			return "", heapFilesWrongSegment
+			return "", heapFilesWrongSegment, detectFailed
 		}
 		// A file modified in the same second as the capture may be
 		// modified again in that second without changing its mtime.
 		if mtime >= s.NowSec {
-			return "", "data file was modified during signature capture"
+			return "", "data file was modified during signature capture", detectBusy
 		}
 		files = append(files, fmt.Sprintf("%d@%d", fileNo, mtime))
 	}
-	return strings.Join(files, ","), ""
+	return strings.Join(files, ","), "", 0
 }
 
-func collectAOSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]string {
-	result := make(map[string]string)
+func collectAOSignatures(conn *dbconn.DBConn, rels []relationInfo, out *sourceSignatures) {
 	if len(rels) == 0 {
-		return result
+		return
 	}
 
 	// Since GPDB 7 (and in Cloudberry) the coordinator no longer keeps the AO
@@ -889,18 +1154,13 @@ func collectAOSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]st
 	for _, r := range rels {
 		if r.SegTable == "" {
 			gplog.Verbose("[incremental] AO table \"%v.%v\" has no aoseg table, it will always be copied", r.Schema, r.Name)
+			out.fail(r.Schema+"."+r.Name, detectFailed)
 			continue
 		}
 		valid = append(valid, r)
 	}
 
-	for start := 0; start < len(valid); start += incrementalAOBatchSize {
-		end := start + incrementalAOBatchSize
-		if end > len(valid) {
-			end = len(valid)
-		}
-		batch := valid[start:end]
-
+	query := func(batch []relationInfo) ([]aoStat, error) {
 		subQueries := make([]string, 0, len(batch))
 		for _, r := range batch {
 			from := r.SegTable
@@ -910,36 +1170,33 @@ func collectAOSignatures(conn *dbconn.DBConn, rels []relationInfo) map[string]st
 			subQueries = append(subQueries, fmt.Sprintf(
 				"SELECT %d::bigint AS oid, COALESCE(sum(modcount), 0)::bigint AS modcount FROM %s", r.Oid, from))
 		}
-		query := strings.Join(subQueries, "\nUNION ALL\n")
+		q := strings.Join(subQueries, "\nUNION ALL\n")
 
-		gplog.Debug("[incremental] collectAOSignatures, query is %v", query)
+		gplog.Debug("[incremental] collectAOSignatures, query is %v", q)
 		stats := make([]aoStat, 0)
-		if err := conn.Select(&stats, query); err != nil {
-			gplog.Warn("[incremental] Failed to collect modcount of AO tables: %v, %v AO tables will always be copied", err, len(batch))
-			continue
-		}
-
-		for k, v := range buildAOSignatures(batch, stats) {
-			result[k] = v
-		}
+		err := conn.Select(&stats, q)
+		return stats, err
 	}
 
-	return result
+	collectInBatches("AO", valid, incrementalAOBatchSize, out, query,
+		func(batch []relationInfo, stats []aoStat) {
+			buildAOSignatures(batch, stats, out)
+		})
 }
 
-func buildAOSignatures(rels []relationInfo, stats []aoStat) map[string]string {
+func buildAOSignatures(rels []relationInfo, stats []aoStat, out *sourceSignatures) {
 	modcounts := make(map[int64]int64, len(stats))
 	for _, s := range stats {
 		modcounts[s.Oid] = s.Modcount
 	}
 
-	result := make(map[string]string)
 	for _, r := range rels {
+		fqn := r.Schema + "." + r.Name
 		mc, ok := modcounts[r.Oid]
 		if !ok {
+			out.fail(fqn, detectFailed)
 			continue
 		}
-		result[r.Schema+"."+r.Name] = fmt.Sprintf("%s|%d|%d|%s", r.Storage, r.Relfilenode, mc, r.LastDDL)
+		out.set(fqn, fmt.Sprintf("%s|%d|%d|%s", r.Storage, r.Relfilenode, mc, r.LastDDL))
 	}
-	return result
 }

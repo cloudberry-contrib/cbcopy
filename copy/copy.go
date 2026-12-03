@@ -142,6 +142,7 @@ func (app *Application) SetFlagDefaults(flagSet *pflag.FlagSet) {
 	flagSet.String(option.CONNECTION_MODE, "push", "Connection mode, 'push' (source connects to dest) or 'pull' (dest connects to source)")
 	flagSet.Bool(option.INCREMENTAL, false, "Only copy tables whose data changed since the last incremental copy (implies --data-only and --truncate)")
 	flagSet.String(option.INCREMENTAL_STATE_DIR, "", "Directory of the state files used by --incremental (default: $HOME/gpAdminLogs)")
+	flagSet.Bool(option.INCREMENTAL_STRICT, false, "With --incremental, fail if the change signature of a table can't be captured because of an error, instead of copying the table")
 }
 
 // doFlagValidation validates the command-line flags and performs necessary checks.
@@ -366,6 +367,10 @@ func (app *Application) doCopy() {
 				app.applicationName, &app.encodingGuc, pgsd)
 			copyManager.incremental = incrTracker
 			copyManager.Copy(tablec)
+			if incrTracker != nil {
+				// the copy workers are done, the connections can be reused
+				incrTracker.SyncSequences(srcConn, destConn)
+			}
 			copyManager.Close()
 		}
 
@@ -413,7 +418,37 @@ func (app *Application) prepareIncremental(srcDbName, destDbName string, srcConn
 	gplog.FatalOnError(err)
 	gplog.Info("[incremental] Using state file %v (%v table records)", statePath, state.Len())
 
-	tracker := NewIncrementalTracker(state, srcConn, destConn, *srcTables, *destTables)
+	tracker, err := NewIncrementalTracker(state, srcConn, destConn, *srcTables, *destTables,
+		utils.MustGetFlagBool(option.INCREMENTAL_STRICT))
+	if err != nil {
+		state.Close()
+		gplog.Fatal(err, "")
+	}
+
+	if missing := tracker.MissingDestTables(*srcTables, *destTables); len(missing) > 0 {
+		gplog.Warn("[incremental] %v destination tables don't exist, their copy will fail; "+
+			"create them first (e.g. with --metadata-only for these tables): %v", len(missing), abbreviateList(missing, 20))
+	}
+	if orphans := tracker.CheckOrphans(); len(orphans) > 0 {
+		gplog.Warn("[incremental] %v source tables copied by a previous run no longer exist, "+
+			"their destination tables still contain the data of the last copy: %v", len(orphans), abbreviateList(orphans, 20))
+	}
+
+	// The sequences belong to all copied tables, not only to the changed ones.
+	leafToRoot := make(map[string]string)
+	leaves, err := app.queryWrapper.GetPartitionLeafTables(srcConn, false)
+	if err != nil {
+		gplog.Warn("[incremental] Failed to get the partition tables of the source database: %v, "+
+			"sequences of partitioned tables may not be synchronized", err)
+	}
+	for _, l := range leaves {
+		leafToRoot[l.LeafName] = l.RootName
+	}
+	tracker.sequences, err = collectSequencePairs(srcConn, *srcTables, *destTables, leafToRoot,
+		config.GetCopyMode() == option.CopyModeTable)
+	if err != nil {
+		gplog.Error("[incremental] Failed to get the sequences of the source database: %v, sequence values are not synchronized", err)
+	}
 
 	total := len(*srcTables)
 	*srcTables, *destTables = tracker.Filter(*srcTables, *destTables)

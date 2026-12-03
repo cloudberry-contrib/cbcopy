@@ -110,4 +110,85 @@ var _ = Describe("--incremental migration tests", func() {
 			"public.inc_ao":        101, // still skipped
 		})
 	})
+	It("synchronizes sequences, detects DDL on heap tables and reports dropped source tables", func() {
+		srcTestConn := testutils.SetupTestDbConn("source_db")
+		destTestConn := testutils.SetupTestDbConn("target_db")
+		tables := []string{"inc_seq", "inc_ddl", "inc_dropped"}
+		stateDir, err := os.MkdirTemp("", "cbcopy_incremental")
+		Expect(err).ToNot(HaveOccurred())
+		defer func() {
+			for _, t := range tables {
+				testhelper.AssertQueryRuns(srcTestConn, "DROP TABLE IF EXISTS public."+t)
+				testhelper.AssertQueryRuns(destTestConn, "DROP TABLE IF EXISTS public."+t)
+			}
+			srcTestConn.Close()
+			destTestConn.Close()
+			os.RemoveAll(stateDir)
+		}()
+
+		testhelper.AssertQueryRuns(srcTestConn, "CREATE TABLE public.inc_seq (id serial, i int)")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_seq (id serial, i int)")
+		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public.inc_seq (i) SELECT generate_series(1,100)")
+		// set the hint bits now, so that reading the table during the copy
+		// doesn't dirty its pages and the next run can skip it
+		testhelper.AssertQueryRuns(srcTestConn, "VACUUM public.inc_seq")
+		// the destination already has the column added on the source later
+		testhelper.AssertQueryRuns(srcTestConn, "CREATE TABLE public.inc_ddl (i int)")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_ddl (i int, j int DEFAULT 7)")
+		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public.inc_ddl SELECT generate_series(1,100)")
+		testhelper.AssertQueryRuns(srcTestConn, "CREATE TABLE public.inc_dropped (i int)")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_dropped (i int)")
+		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public.inc_dropped SELECT generate_series(1,100)")
+
+		runIncremental := func(tables ...string) string {
+			includes := make([]string, 0, len(tables))
+			for _, t := range tables {
+				includes = append(includes, "source_db.public."+t)
+			}
+			return string(cbcopy(cbcopyPath,
+				"--source-host", sourceConn.Host,
+				"--source-port", strconv.Itoa(sourceConn.Port),
+				"--source-user", sourceConn.User,
+				"--dest-host", destConn.Host,
+				"--dest-port", strconv.Itoa(destConn.Port),
+				"--dest-user", destConn.User,
+				"--include-table", strings.Join(includes, ","),
+				"--dest-dbname", "target_db",
+				"--incremental",
+				"--incremental-strict",
+				"--incremental-state-dir", stateDir))
+		}
+
+		// last_value isn't necessarily the number of rows (sequence caching),
+		// so compare with the source sequence
+		seqQuery := "SELECT last_value::text || ',' || is_called::text AS string FROM public.inc_seq_id_seq"
+		output := runIncremental(tables...)
+		Expect(output).To(ContainSubstring("3 of 3 tables changed or never copied"))
+		Expect(output).To(ContainSubstring("Synchronized the values of 1 of 1 sequences"))
+		firstValue := dbconn.MustSelectString(srcTestConn, seqQuery)
+		Expect(dbconn.MustSelectString(destTestConn, seqQuery)).To(Equal(firstValue))
+
+		// marker rows make a skipped table observable
+		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_seq (id, i) VALUES (0, 0)")
+		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_ddl VALUES (0, 0)")
+
+		// a new sequence value without a data change of the table
+		testhelper.AssertQueryRuns(srcTestConn, "SELECT nextval('public.inc_seq_id_seq')")
+		// doesn't rewrite the data files, but changes the content of the table
+		testhelper.AssertQueryRuns(srcTestConn, "ALTER TABLE public.inc_ddl ADD COLUMN j int DEFAULT 7")
+		testhelper.AssertQueryRuns(srcTestConn, "DROP TABLE public.inc_dropped")
+
+		output = runIncremental("inc_seq", "inc_ddl")
+		Expect(output).To(ContainSubstring("1 source tables copied by a previous run no longer exist"))
+		Expect(output).To(ContainSubstring("public.inc_dropped => public.inc_dropped"))
+		assertDataRestored(destTestConn, map[string]int{
+			"public.inc_seq":     101, // skipped
+			"public.inc_ddl":     100, // copied again because of the DDL
+			"public.inc_dropped": 100,
+		})
+		Expect(dbconn.MustSelectString(destTestConn, "SELECT count(*) AS string FROM public.inc_ddl WHERE j = 7")).To(Equal("100"))
+		secondValue := dbconn.MustSelectString(srcTestConn, seqQuery)
+		Expect(secondValue).ToNot(Equal(firstValue))
+		Expect(dbconn.MustSelectString(destTestConn, seqQuery)).To(Equal(secondValue))
+	})
 })

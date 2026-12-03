@@ -1,6 +1,7 @@
 package copy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,7 +247,7 @@ func TestIncrementalTrackerFilter(t *testing.T) {
 
 func TestBuildHeapSignatures(t *testing.T) {
 	rels := []relationInfo{
-		{Schema: "public", Name: "stable", Oid: 1, Relfilenode: 11},
+		{Schema: "public", Name: "stable", Oid: 1, Relfilenode: 11, LastDDL: "2026-01-01 00:00:00+08"},
 		{Schema: "public", Name: "unstable", Oid: 2, Relfilenode: 22},
 		{Schema: "public", Name: "missing", Oid: 3, Relfilenode: 33},
 		{Schema: "public", Name: "nofiles", Oid: 4, Relfilenode: 44},
@@ -254,6 +255,15 @@ func TestBuildHeapSignatures(t *testing.T) {
 		{Schema: "public", Name: "subquery_on_coordinator", Oid: 6, Relfilenode: 66},
 		{Schema: "public", Name: "file_missing", Oid: 7, Relfilenode: 77},
 		{Schema: "public", Name: "file_out_of_order", Oid: 8, Relfilenode: 88},
+	}
+	wantStatus := map[string]detectStatus{
+		"public.unstable":                detectBusy,
+		"public.missing":                 detectFailed,
+		"public.nofiles":                 detectFailed,
+		"public.on_coordinator":          detectFailed,
+		"public.subquery_on_coordinator": detectFailed,
+		"public.file_missing":            detectFailed,
+		"public.file_out_of_order":       detectFailed,
 	}
 	const segSize = 8192
 	stats := []heapSegmentStat{
@@ -270,21 +280,26 @@ func TestBuildHeapSignatures(t *testing.T) {
 		{ExecSeg: 0, Oid: 8, SegId: 0, Relfilenode: 800, Size: 16384, Files: "0:1@1000,0:0@1000", NowSec: 2000},
 	}
 
-	sigs := buildHeapSignatures(rels, stats, segSize)
-	want := "heap|11|0:100:16384:0@1000,1@1500;1:101:8192:0@1000"
-	if sigs["public.stable"] != want {
-		t.Fatalf("got %q, want %q", sigs["public.stable"], want)
+	out := newSourceSignatures()
+	buildHeapSignatures(rels, stats, segSize, out)
+	// the last DDL time is part of the signature
+	want := "heap|11|2026-01-01 00:00:00+08|0:100:16384:0@1000,1@1500;1:101:8192:0@1000"
+	if out.sigs["public.stable"] != want {
+		t.Fatalf("got %q, want %q", out.sigs["public.stable"], want)
 	}
-	for _, r := range rels[1:] {
-		name := r.Schema + "." + r.Name
-		if _, ok := sigs[name]; ok {
-			t.Fatalf("table %v must not have a signature", name)
+	if len(out.sigs) != 1 {
+		t.Fatalf("only public.stable must have a signature, got %v", out.sigs)
+	}
+	for fqn, st := range wantStatus {
+		if out.undetected[fqn] != st {
+			t.Fatalf("status of %v = %v, want %v", fqn, out.undetected[fqn], st)
 		}
 	}
 
 	// reversed input order must give the same signature
-	reversed := []heapSegmentStat{stats[1], stats[0]}
-	if got := buildHeapSignatures(rels[:1], reversed, segSize)["public.stable"]; got != want {
+	reversed := newSourceSignatures()
+	buildHeapSignatures(rels[:1], []heapSegmentStat{stats[1], stats[0]}, segSize, reversed)
+	if got := reversed.sigs["public.stable"]; got != want {
 		t.Fatalf("signature depends on segment order: %q", got)
 	}
 }
@@ -295,15 +310,206 @@ func TestBuildAOSignatures(t *testing.T) {
 		{Schema: "public", Name: "co", Oid: 2, Relfilenode: 22, Storage: storageAOColumn},
 		{Schema: "public", Name: "failed", Oid: 3, Relfilenode: 33, Storage: storageAORow},
 	}
-	sigs := buildAOSignatures(rels, []aoStat{{Oid: 1, Modcount: 5}, {Oid: 2, Modcount: 0}})
-	if sigs["public.ao"] != "ao_row|11|5|2026-01-01 00:00:00+08" {
-		t.Fatalf("unexpected signature %q", sigs["public.ao"])
+	out := newSourceSignatures()
+	buildAOSignatures(rels, []aoStat{{Oid: 1, Modcount: 5}, {Oid: 2, Modcount: 0}}, out)
+	if out.sigs["public.ao"] != "ao_row|11|5|2026-01-01 00:00:00+08" {
+		t.Fatalf("unexpected signature %q", out.sigs["public.ao"])
 	}
-	if sigs["public.co"] != "ao_column|22|0|" {
-		t.Fatalf("unexpected signature %q", sigs["public.co"])
+	if out.sigs["public.co"] != "ao_column|22|0|" {
+		t.Fatalf("unexpected signature %q", out.sigs["public.co"])
 	}
-	if _, ok := sigs["public.failed"]; ok {
-		t.Fatalf("table without modcount must not have a signature")
+	if _, ok := out.sigs["public.failed"]; ok || out.undetected["public.failed"] != detectFailed {
+		t.Fatalf("table without modcount must be marked as failed")
+	}
+}
+
+func TestCollectInBatchesRetriesTableByTable(t *testing.T) {
+	rels := make([]relationInfo, 5)
+	for i := range rels {
+		rels[i] = relationInfo{Schema: "public", Name: fmt.Sprintf("t%d", i), Oid: int64(i)}
+	}
+	calls := 0
+	query := func(batch []relationInfo) ([]int64, error) {
+		calls++
+		oids := make([]int64, 0, len(batch))
+		for _, r := range batch {
+			// a single broken table makes the whole batch fail
+			if r.Name == "t1" {
+				return nil, fmt.Errorf("broken")
+			}
+			oids = append(oids, r.Oid)
+		}
+		return oids, nil
+	}
+	out := newSourceSignatures()
+	collectInBatches("test", rels, 3, out, query, func(batch []relationInfo, oids []int64) {
+		for _, o := range oids {
+			out.set(fmt.Sprintf("public.t%d", o), "sig")
+		}
+	})
+	// batch [t0 t1 t2] fails and is retried one by one, batch [t3 t4] succeeds
+	if calls != 5 {
+		t.Fatalf("expected 5 queries, got %d", calls)
+	}
+	for _, name := range []string{"public.t0", "public.t2", "public.t3", "public.t4"} {
+		if out.sigs[name] != "sig" {
+			t.Fatalf("%v must have a signature, got %v", name, out.sigs)
+		}
+	}
+	if out.undetected["public.t1"] != detectFailed || len(out.undetected) != 1 {
+		t.Fatalf("only public.t1 must fail, got %v", out.undetected)
+	}
+}
+
+func TestCollectInBatchesStopsOnGeneralError(t *testing.T) {
+	rels := make([]relationInfo, 10)
+	for i := range rels {
+		rels[i] = relationInfo{Schema: "public", Name: fmt.Sprintf("t%d", i), Oid: int64(i)}
+	}
+	calls := 0
+	query := func(batch []relationInfo) ([]int64, error) {
+		calls++
+		return nil, fmt.Errorf("permission denied")
+	}
+	out := newSourceSignatures()
+	collectInBatches("test", rels, 3, out, query, func([]relationInfo, []int64) {
+		t.Fatalf("build must not be called")
+	})
+	// first batch + its 3 single-table retries, then no more queries
+	if calls != 4 {
+		t.Fatalf("expected 4 queries, got %d", calls)
+	}
+	if len(out.undetected) != len(rels) {
+		t.Fatalf("all tables must be marked as failed, got %v", out.undetected)
+	}
+}
+
+func TestReportDetection(t *testing.T) {
+	sigs := newSourceSignatures()
+	sigs.set("public.a", "sig")
+	sigs.fail("public.b", detectUnsupported)
+	sigs.fail("public.c", detectBusy)
+	if err := reportDetection(sigs, 3, true); err != nil {
+		t.Fatalf("unsupported and busy tables must not fail strict mode: %v", err)
+	}
+	sigs.fail("public.d", detectFailed)
+	if err := reportDetection(sigs, 4, false); err != nil {
+		t.Fatalf("unexpected error without strict mode: %v", err)
+	}
+	err := reportDetection(sigs, 4, true)
+	if err == nil || !strings.Contains(err.Error(), "public.d") {
+		t.Fatalf("expected strict mode error naming public.d, got %v", err)
+	}
+}
+
+func TestMissingDestTables(t *testing.T) {
+	src := []option.Table{{Schema: "public", Name: "a"}, {Schema: "public", Name: "b"}}
+	dst := []option.Table{{Schema: "public", Name: "a"}, {Schema: "s2", Name: "b"}}
+
+	unknown := &IncrementalTracker{}
+	if m := unknown.MissingDestTables(src, dst); len(m) != 0 {
+		t.Fatalf("nothing is missing if the destination tables are unknown, got %v", m)
+	}
+	tracker := &IncrementalTracker{destExisting: map[string]bool{"public.a": true, "public.b": true}}
+	if m := tracker.MissingDestTables(src, dst); len(m) != 1 || m[0] != "public.b => s2.b" {
+		t.Fatalf("unexpected missing tables %v", m)
+	}
+}
+
+func TestCheckOrphans(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	s, err := OpenIncrementalState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []incrementalStateEntry{
+		{SrcTable: "public.alive", DestTable: "public.alive", SrcSignature: "s1", DestRelfilenode: "1"},
+		{SrcTable: "public.dropped", DestTable: "public.dropped", SrcSignature: "s2", DestRelfilenode: "2"},
+		{SrcTable: "public.gone", DestTable: "public.gone", SrcSignature: "s3", DestRelfilenode: "3"},
+	} {
+		if err := s.Record(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tracker := &IncrementalTracker{
+		state:        s,
+		srcExisting:  map[string]bool{"public.alive": true},
+		destExisting: map[string]bool{"public.alive": true, "public.dropped": true},
+	}
+	orphans := tracker.CheckOrphans()
+	if len(orphans) != 1 || orphans[0] != "public.dropped => public.dropped" {
+		t.Fatalf("unexpected orphans %v", orphans)
+	}
+	if _, ok := s.Get("public.gone", "public.gone"); ok {
+		t.Fatalf("record of a pair that no longer exists on both sides must be removed")
+	}
+
+	// the deletion survives an interrupted run (no compaction)
+	unlockIncrementalState(s.lockF)
+	s.lockF = nil
+	s2, err := OpenIncrementalState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Len() != 2 {
+		t.Fatalf("expected 2 entries after reload, got %d", s2.Len())
+	}
+	if _, ok := s2.Get("public.gone", "public.gone"); ok {
+		t.Fatalf("deleted record came back after reload")
+	}
+	s2.Close()
+	s.Close()
+
+	// unknown source tables: nothing is reported or removed
+	if o := (&IncrementalTracker{state: s2}).CheckOrphans(); len(o) != 0 {
+		t.Fatalf("unexpected orphans %v", o)
+	}
+}
+
+func TestMapSequencePairs(t *testing.T) {
+	src := []option.Table{{Schema: "public", Name: "a"}, {Schema: "public", Name: "b"}, {Schema: "s1", Name: "c"}}
+	dst := []option.Table{{Schema: "public", Name: "a"}, {Schema: "public", Name: "b"}, {Schema: "d1", Name: "c"}}
+	tableSeqs := []tableSequence{
+		{TableSchema: "public", TableName: "a", SeqSchema: "public", SeqName: "a_id_seq"},
+		// shared by two tables, must appear once
+		{TableSchema: "public", TableName: "b", SeqSchema: "public", SeqName: "shared_seq"},
+		{TableSchema: "public", TableName: "a", SeqSchema: "public", SeqName: "shared_seq"},
+		// follows the schema of its table
+		{TableSchema: "s1", TableName: "c", SeqSchema: "s1", SeqName: "c_id_seq"},
+		// in another copied schema: follows that schema's mapping
+		{TableSchema: "public", TableName: "b", SeqSchema: "s1", SeqName: "other_seq"},
+		// in a schema that isn't copied: same schema
+		{TableSchema: "public", TableName: "b", SeqSchema: "ext", SeqName: "ext_seq"},
+		// table not copied
+		{TableSchema: "public", TableName: "not_copied", SeqSchema: "public", SeqName: "nc_seq"},
+	}
+
+	// sequence of a partition root whose leaves are copied into another schema
+	src = append(src, option.Table{Schema: "public", Name: "p_1"})
+	dst = append(dst, option.Table{Schema: "d2", Name: "p_1"})
+	tableSeqs = append(tableSeqs, tableSequence{TableSchema: "public", TableName: "p", SeqSchema: "public", SeqName: "p_id_seq"})
+	leafToRoot := map[string]string{"public.p_1": "public.p"}
+
+	got := mapSequencePairs(tableSeqs, nil, src, dst, leafToRoot)
+	want := []sequencePair{
+		{"ext.ext_seq", "ext.ext_seq"},
+		{"public.a_id_seq", "public.a_id_seq"},
+		{"public.p_id_seq", "d2.p_id_seq"},
+		{"public.shared_seq", "public.shared_seq"},
+		{"s1.c_id_seq", "d1.c_id_seq"},
+		{"s1.other_seq", "d1.other_seq"},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// schema sequences (non-table modes): only those of copied schemas
+	schemaSeqs := []schemaSequence{{Schema: "public", Name: "standalone"}, {Schema: "s1", Name: "x"}, {Schema: "ext", Name: "y"}}
+	got = mapSequencePairs(nil, schemaSeqs, src, dst, nil)
+	want = []sequencePair{{"public.standalone", "public.standalone"}, {"s1.x", "d1.x"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }
 
@@ -338,6 +544,7 @@ func newIncrementalFlags(set map[string]string) *pflag.FlagSet {
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags.Bool(option.INCREMENTAL, false, "")
 	flags.String(option.INCREMENTAL_STATE_DIR, "", "")
+	flags.Bool(option.INCREMENTAL_STRICT, false, "")
 	flags.Bool(option.METADATA_ONLY, false, "")
 	flags.Bool(option.GLOBAL_METADATA_ONLY, false, "")
 	flags.Bool(option.WITH_GLOBAL_METADATA, false, "")
@@ -366,6 +573,8 @@ func TestIncrementalValidator(t *testing.T) {
 		{"with truncate and data-only", map[string]string{option.INCREMENTAL: "true", option.TRUNCATE: "true", option.DATA_ONLY: "true"}, ""},
 		{"with state dir", map[string]string{option.INCREMENTAL: "true", option.INCREMENTAL_STATE_DIR: "/tmp"}, ""},
 		{"state dir without incremental", map[string]string{option.INCREMENTAL_STATE_DIR: "/tmp"}, "requires option \"incremental\""},
+		{"with strict", map[string]string{option.INCREMENTAL: "true", option.INCREMENTAL_STRICT: "true"}, ""},
+		{"strict without incremental", map[string]string{option.INCREMENTAL_STRICT: "true"}, "\"incremental-strict\" requires option \"incremental\""},
 		{"with append", map[string]string{option.INCREMENTAL: "true", option.APPEND: "true"}, "incremental, append"},
 		{"with skip-existing", map[string]string{option.INCREMENTAL: "true", option.SKIP_EXISTING: "true"}, "incremental, skip-existing"},
 		{"with metadata-only", map[string]string{option.INCREMENTAL: "true", option.METADATA_ONLY: "true"}, "incremental, metadata-only"},

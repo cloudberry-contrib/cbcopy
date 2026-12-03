@@ -55,6 +55,7 @@ const (
 	CONNECTION_MODE         = "connection-mode"
 	INCREMENTAL             = "incremental"
 	INCREMENTAL_STATE_DIR   = "incremental-state-dir"
+	INCREMENTAL_STRICT      = "incremental-strict"
 )
 
 const (
