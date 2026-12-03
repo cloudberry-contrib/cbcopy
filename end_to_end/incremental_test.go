@@ -174,9 +174,8 @@ var _ = Describe("--incremental migration tests", func() {
 		// set the hint bits now, so that reading the table during the copy
 		// doesn't dirty its pages and the next run can skip it
 		testhelper.AssertQueryRuns(srcTestConn, "VACUUM public.inc_seq")
-		// the destination already has the column added on the source later
 		testhelper.AssertQueryRuns(srcTestConn, "CREATE TABLE public.inc_ddl (i int)")
-		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_ddl (i int, j int DEFAULT 7)")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_ddl (i int)")
 		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public.inc_ddl SELECT generate_series(1,100)")
 		testhelper.AssertQueryRuns(srcTestConn, "CREATE TABLE public.inc_dropped (i int)")
 		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE public.inc_dropped (i int)")
@@ -215,8 +214,12 @@ var _ = Describe("--incremental migration tests", func() {
 
 		// a new sequence value without a data change of the table
 		testhelper.AssertQueryRuns(srcTestConn, "SELECT nextval('public.inc_seq_id_seq')")
-		// doesn't rewrite the data files, but changes the content of the table
+		// doesn't rewrite the data files, but changes the content of the table;
+		// the same DDL on the destination (the user keeps the definitions in
+		// sync) changes neither its relfilenode nor its size, so the copy
+		// must be triggered by the DDL time in the source signature
 		testhelper.AssertQueryRuns(srcTestConn, "ALTER TABLE public.inc_ddl ADD COLUMN j int DEFAULT 7")
+		testhelper.AssertQueryRuns(destTestConn, "ALTER TABLE public.inc_ddl ADD COLUMN j int DEFAULT 7")
 		testhelper.AssertQueryRuns(srcTestConn, "DROP TABLE public.inc_dropped")
 
 		output = runIncremental("inc_seq", "inc_ddl")
