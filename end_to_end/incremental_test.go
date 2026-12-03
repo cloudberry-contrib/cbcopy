@@ -50,6 +50,8 @@ var _ = Describe("--incremental migration tests", func() {
 			testhelper.AssertQueryRuns(srcTestConn, ddl[t])
 			testhelper.AssertQueryRuns(destTestConn, ddl[t])
 			testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public."+t+" SELECT generate_series(1,100)")
+			// set the hint bits before the first copy, see below
+			testhelper.AssertQueryRuns(srcTestConn, "VACUUM public."+t)
 			includes = append(includes, "source_db.public."+t)
 		}
 
@@ -75,11 +77,29 @@ var _ = Describe("--incremental migration tests", func() {
 			"public.inc_ao": 100, "public.inc_co": 100, "public.inc_ao_trunc": 100,
 		})
 
-		// An extra row on the destination doesn't change its relfilenode, so
-		// it stays there as long as the source table is skipped. This makes
-		// the skipped tables observable.
-		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_heap_same VALUES (0)")
-		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_ao VALUES (0)")
+		// A skipped table keeps the relfilenode of its destination table,
+		// every copy truncates it and gets a new one.
+		relfilenodes := func() map[string]string {
+			result := make(map[string]string)
+			for _, t := range tables {
+				result[t] = destRelfilenode(destTestConn, "public."+t)
+			}
+			return result
+		}
+		assertSkipped := func(before map[string]string, skipped ...string) {
+			after := relfilenodes()
+			for _, t := range tables {
+				isSkipped := false
+				for _, s := range skipped {
+					isSkipped = isSkipped || s == t
+				}
+				if isSkipped {
+					Expect(after[t]).To(Equal(before[t]), "table %v must be skipped", t)
+				} else {
+					Expect(after[t]).ToNot(Equal(before[t]), "table %v must be copied", t)
+				}
+			}
+		}
 
 		testhelper.AssertQueryRuns(srcTestConn, "UPDATE public.inc_heap_upd SET i = -i WHERE i <= 10")
 		testhelper.AssertQueryRuns(srcTestConn, "DELETE FROM public.inc_heap_empty")
@@ -87,14 +107,19 @@ var _ = Describe("--incremental migration tests", func() {
 		// same modcount as before the truncate, detected by relfilenode/DDL time
 		testhelper.AssertQueryRuns(srcTestConn, "TRUNCATE public.inc_ao_trunc")
 		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO public.inc_ao_trunc SELECT generate_series(1,50)")
+		// set the hint bits now, so that reading the tables during the copy
+		// doesn't dirty their pages (which would make the next run copy them
+		// again)
+		for _, t := range tables {
+			testhelper.AssertQueryRuns(srcTestConn, "VACUUM public."+t)
+		}
 
-		output = runIncremental()
-		// inc_heap_upd may be counted twice in later runs because of hint
-		// bits, so only assert the unchanged tables here.
-		Expect(output).To(ContainSubstring("tables changed or never copied"))
+		before := relfilenodes()
+		runIncremental()
+		assertSkipped(before, "inc_heap_same", "inc_ao")
 		assertDataRestored(destTestConn, map[string]int{
-			"public.inc_heap_same":  101, // skipped
-			"public.inc_ao":         101, // skipped
+			"public.inc_heap_same":  100,
+			"public.inc_ao":         100,
 			"public.inc_heap_upd":   100,
 			"public.inc_heap_empty": 0,
 			"public.inc_co":         90,
@@ -102,14 +127,31 @@ var _ = Describe("--incremental migration tests", func() {
 		})
 		Expect(dbconn.MustSelectString(destTestConn, "SELECT count(*) AS string FROM public.inc_heap_upd WHERE i < 0")).To(Equal("10"))
 
-		// a truncated destination table is copied again
+		// changes on the destination: a truncated table, a DELETE on AO and
+		// AOCO tables and an INSERT that grows a heap table are copied again
 		testhelper.AssertQueryRuns(destTestConn, "TRUNCATE public.inc_heap_same")
-		runIncremental()
+		testhelper.AssertQueryRuns(destTestConn, "DELETE FROM public.inc_ao WHERE i <= 10")
+		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_co VALUES (0)")
+		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_heap_upd SELECT generate_series(1,100000)")
+		before = relfilenodes()
+		output = runIncremental()
+		Expect(output).To(ContainSubstring("destination tables were changed since the last copy"))
+		assertSkipped(before, "inc_heap_empty", "inc_ao_trunc")
 		assertDataRestored(destTestConn, map[string]int{
 			"public.inc_heap_same": 100,
-			"public.inc_ao":        101, // still skipped
+			"public.inc_ao":        100,
+			"public.inc_co":        90,
+			"public.inc_heap_upd":  100,
 		})
+
+		// nothing changed on either side: every table is skipped, i.e. the
+		// signatures recorded after a copy are stable
+		before = relfilenodes()
+		output = runIncremental()
+		Expect(output).To(ContainSubstring("0 of 6 tables changed or never copied"))
+		assertSkipped(before, tables...)
 	})
+
 	It("synchronizes sequences, detects DDL on heap tables and reports dropped source tables", func() {
 		srcTestConn := testutils.SetupTestDbConn("source_db")
 		destTestConn := testutils.SetupTestDbConn("target_db")
@@ -168,9 +210,8 @@ var _ = Describe("--incremental migration tests", func() {
 		firstValue := dbconn.MustSelectString(srcTestConn, seqQuery)
 		Expect(dbconn.MustSelectString(destTestConn, seqQuery)).To(Equal(firstValue))
 
-		// marker rows make a skipped table observable
-		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_seq (id, i) VALUES (0, 0)")
-		testhelper.AssertQueryRuns(destTestConn, "INSERT INTO public.inc_ddl VALUES (0, 0)")
+		seqRel := destRelfilenode(destTestConn, "public.inc_seq")
+		ddlRel := destRelfilenode(destTestConn, "public.inc_ddl")
 
 		// a new sequence value without a data change of the table
 		testhelper.AssertQueryRuns(srcTestConn, "SELECT nextval('public.inc_seq_id_seq')")
@@ -181,9 +222,12 @@ var _ = Describe("--incremental migration tests", func() {
 		output = runIncremental("inc_seq", "inc_ddl")
 		Expect(output).To(ContainSubstring("1 source tables copied by a previous run no longer exist"))
 		Expect(output).To(ContainSubstring("public.inc_dropped => public.inc_dropped"))
+		Expect(destRelfilenode(destTestConn, "public.inc_seq")).To(Equal(seqRel), "inc_seq must be skipped")
+		// copied again because of the DDL
+		Expect(destRelfilenode(destTestConn, "public.inc_ddl")).ToNot(Equal(ddlRel), "inc_ddl must be copied")
 		assertDataRestored(destTestConn, map[string]int{
-			"public.inc_seq":     101, // skipped
-			"public.inc_ddl":     100, // copied again because of the DDL
+			"public.inc_seq":     100,
+			"public.inc_ddl":     100,
 			"public.inc_dropped": 100,
 		})
 		Expect(dbconn.MustSelectString(destTestConn, "SELECT count(*) AS string FROM public.inc_ddl WHERE j = 7")).To(Equal("100"))
@@ -192,3 +236,8 @@ var _ = Describe("--incremental migration tests", func() {
 		Expect(dbconn.MustSelectString(destTestConn, seqQuery)).To(Equal(secondValue))
 	})
 })
+
+func destRelfilenode(conn *dbconn.DBConn, table string) string {
+	return dbconn.MustSelectString(conn,
+		"SELECT relfilenode::text AS string FROM pg_class WHERE oid = '"+table+"'::regclass")
+}

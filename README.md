@@ -229,10 +229,22 @@ How it works:
   missing privileges), the table is copied and a warning is logged; with
   `--incremental-strict` cbcopy fails instead, before copying the tables of
   that database (databases processed earlier in the same run are already copied).
-- A table is skipped only if its signature and the relfilenode of its
-  destination table are the same as recorded after its last successful copy,
-  so a destination table that was truncated or recreated in the meantime is
-  copied again.
+- A table is skipped only if its signature and the state of its destination
+  table are the same as recorded after its last successful copy. cbcopy logs
+  a warning listing the destination tables that were changed. The
+  destination state consists of:
+  - the relfilenode, so a destination table that was truncated or recreated
+    is copied again;
+  - for append-optimized row/column tables, the sum of `modcount`, so any
+    `INSERT`/`UPDATE`/`DELETE` on the destination table is detected;
+  - for heap tables, the table size. This only detects changes that grow the
+    table: a `DELETE`, or an `INSERT`/`UPDATE` that fits into the free space
+    of the existing pages, is **not** detected. Don't write to the
+    destination tables between incremental runs.
+
+  A destination table whose state can't be determined is copied (or makes
+  cbcopy fail with `--incremental-strict`). State files written by an earlier
+  version have no destination state, so all tables are copied once.
 - The state is kept per source/destination database pair in
   `$HOME/gpAdminLogs/cbcopy_incremental_<src host>_<src port>_<src db>_to_<dest host>_<dest port>_<dest db>.state`
   (use `--incremental-state-dir` to choose another directory). A table is

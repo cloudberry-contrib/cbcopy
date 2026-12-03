@@ -453,6 +453,11 @@ func (app *Application) prepareIncremental(srcDbName, destDbName string, srcConn
 	total := len(*srcTables)
 	*srcTables, *destTables = tracker.Filter(*srcTables, *destTables)
 	unchanged := tracker.Unchanged()
+	if changed := tracker.DestChanged(); len(changed) > 0 {
+		gplog.Warn("[incremental] %v destination tables were changed since the last copy (their source tables were not), "+
+			"they are copied again; the destination tables should not be written between incremental runs: %v",
+			len(changed), abbreviateList(changed, 20))
+	}
 
 	gplog.Info("[incremental] Database \"%v\" => \"%v\": %v of %v tables changed or never copied, %v tables unchanged and skipped",
 		srcDbName, destDbName, len(*srcTables), total, len(unchanged))

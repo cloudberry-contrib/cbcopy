@@ -166,25 +166,30 @@ func TestCheckDuplicateDestTables(t *testing.T) {
 	}
 }
 
-func TestIsPairUnchanged(t *testing.T) {
-	e := incrementalStateEntry{SrcSignature: "sig", DestRelfilenode: "100"}
+func TestComparePair(t *testing.T) {
+	e := incrementalStateEntry{SrcSignature: "sig", DestRelfilenode: "100", DestSignature: "heap|8192"}
 	cases := []struct {
-		name     string
-		entry    incrementalStateEntry
-		sig, rel string
-		want     bool
+		name           string
+		entry          incrementalStateEntry
+		sig, rel, dest string
+		want           pairStatus
 	}{
-		{"same", e, "sig", "100", true},
-		{"source changed", e, "sig2", "100", false},
-		{"source signature unknown", e, "", "100", false},
-		{"recorded signature unknown", incrementalStateEntry{DestRelfilenode: "100"}, "", "100", false},
-		{"dest truncated or recreated", e, "sig", "101", false},
-		{"dest missing", e, "sig", "", false},
-		{"recorded dest unknown", incrementalStateEntry{SrcSignature: "sig"}, "sig", "100", false},
+		{"same", e, "sig", "100", "heap|8192", pairUnchanged},
+		{"source changed", e, "sig2", "100", "heap|8192", pairChanged},
+		{"source changed and dest changed", e, "sig2", "101", "heap|0", pairChanged},
+		{"source signature unknown", e, "", "100", "heap|8192", pairChanged},
+		{"recorded signature unknown", incrementalStateEntry{DestRelfilenode: "100", DestSignature: "heap|8192"}, "", "100", "heap|8192", pairChanged},
+		{"dest truncated or recreated", e, "sig", "101", "heap|8192", pairDestChanged},
+		{"dest written", e, "sig", "100", "heap|16384", pairDestChanged},
+		{"dest missing", e, "sig", "", "", pairChanged},
+		{"dest signature unknown", e, "sig", "100", "", pairChanged},
+		{"recorded dest unknown", incrementalStateEntry{SrcSignature: "sig"}, "sig", "100", "heap|8192", pairChanged},
+		// state written by an older version without destination signature
+		{"recorded dest signature unknown", incrementalStateEntry{SrcSignature: "sig", DestRelfilenode: "100"}, "sig", "100", "heap|8192", pairChanged},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isPairUnchanged(tc.entry, tc.sig, tc.rel); got != tc.want {
+			if got := comparePair(tc.entry, tc.sig, tc.rel, tc.dest); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
@@ -198,9 +203,10 @@ func TestIncrementalTrackerFilter(t *testing.T) {
 	}
 	defer s.Close()
 	for _, e := range []incrementalStateEntry{
-		{SrcTable: "public.same", DestTable: "public.same", SrcSignature: "s1", DestRelfilenode: "1"},
-		{SrcTable: "public.changed", DestTable: "public.changed", SrcSignature: "s2", DestRelfilenode: "2"},
-		{SrcTable: "public.renamed", DestTable: "public.old_target", SrcSignature: "s3", DestRelfilenode: "3"},
+		{SrcTable: "public.same", DestTable: "public.same", SrcSignature: "s1", DestRelfilenode: "1", DestSignature: "d1"},
+		{SrcTable: "public.changed", DestTable: "public.changed", SrcSignature: "s2", DestRelfilenode: "2", DestSignature: "d2"},
+		{SrcTable: "public.renamed", DestTable: "public.old_target", SrcSignature: "s3", DestRelfilenode: "3", DestSignature: "d3"},
+		{SrcTable: "public.dest_written", DestTable: "public.dest_written", SrcSignature: "s5", DestRelfilenode: "5", DestSignature: "d5"},
 	} {
 		if err := s.Record(e); err != nil {
 			t.Fatal(err)
@@ -210,29 +216,41 @@ func TestIncrementalTrackerFilter(t *testing.T) {
 	tracker := &IncrementalTracker{
 		state: s,
 		srcSignatures: map[string]string{
-			"public.same":    "s1",
-			"public.changed": "s2-new",
-			"public.renamed": "s3",
-			"public.new":     "s4",
+			"public.same":         "s1",
+			"public.changed":      "s2-new",
+			"public.renamed":      "s3",
+			"public.new":          "s4",
+			"public.dest_written": "s5",
 		},
 		destRelfilenodes: map[string]string{
-			"public.same":       "1",
-			"public.changed":    "2",
-			"public.new_target": "3",
-			"public.new":        "4",
+			"public.same":         "1",
+			"public.changed":      "2",
+			"public.new_target":   "3",
+			"public.new":          "4",
+			"public.dest_written": "5",
+		},
+		destSignatures: map[string]string{
+			"public.same":         "d1",
+			"public.changed":      "d2",
+			"public.new_target":   "d3",
+			"public.new":          "d4",
+			"public.dest_written": "d5-new",
 		},
 	}
 
 	src := []option.Table{{Schema: "public", Name: "same"}, {Schema: "public", Name: "changed"},
-		{Schema: "public", Name: "renamed"}, {Schema: "public", Name: "new"}}
+		{Schema: "public", Name: "renamed"}, {Schema: "public", Name: "new"}, {Schema: "public", Name: "dest_written"}}
 	dst := []option.Table{{Schema: "public", Name: "same"}, {Schema: "public", Name: "changed"},
-		{Schema: "public", Name: "new_target"}, {Schema: "public", Name: "new"}}
+		{Schema: "public", Name: "new_target"}, {Schema: "public", Name: "new"}, {Schema: "public", Name: "dest_written"}}
 
 	keptSrc, keptDst := tracker.Filter(src, dst)
-	if len(keptSrc) != 3 || len(keptDst) != 3 {
-		t.Fatalf("expected 3 kept pairs, got %v / %v", keptSrc, keptDst)
+	if len(keptSrc) != 4 || len(keptDst) != 4 {
+		t.Fatalf("expected 4 kept pairs, got %v / %v", keptSrc, keptDst)
 	}
-	for i, want := range []string{"changed", "renamed", "new"} {
+	if d := tracker.DestChanged(); len(d) != 1 || d[0] != "public.dest_written => public.dest_written" {
+		t.Fatalf("unexpected dest changed list %v", d)
+	}
+	for i, want := range []string{"changed", "renamed", "new", "dest_written"} {
 		if keptSrc[i].Name != want {
 			t.Fatalf("kept[%d] = %v, want %v", i, keptSrc[i].Name, want)
 		}
@@ -389,14 +407,17 @@ func TestReportDetection(t *testing.T) {
 	sigs.set("public.a", "sig")
 	sigs.fail("public.b", detectUnsupported)
 	sigs.fail("public.c", detectBusy)
-	if err := reportDetection(sigs, 3, true); err != nil {
+	if err := reportDetection(sigs, 3, nil, true); err != nil {
 		t.Fatalf("unsupported and busy tables must not fail strict mode: %v", err)
 	}
+	if err := reportDetection(sigs, 3, []string{"public.x"}, true); err == nil || !strings.Contains(err.Error(), "public.x") {
+		t.Fatalf("expected strict mode error naming destination table public.x, got %v", err)
+	}
 	sigs.fail("public.d", detectFailed)
-	if err := reportDetection(sigs, 4, false); err != nil {
+	if err := reportDetection(sigs, 4, []string{"public.x"}, false); err != nil {
 		t.Fatalf("unexpected error without strict mode: %v", err)
 	}
-	err := reportDetection(sigs, 4, true)
+	err := reportDetection(sigs, 4, nil, true)
 	if err == nil || !strings.Contains(err.Error(), "public.d") {
 		t.Fatalf("expected strict mode error naming public.d, got %v", err)
 	}
@@ -510,6 +531,39 @@ func TestMapSequencePairs(t *testing.T) {
 	want = []sequencePair{{"public.standalone", "public.standalone"}, {"s1.x", "d1.x"}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestBuildDestSignatures(t *testing.T) {
+	heapRels := []relationInfo{
+		{Schema: "public", Name: "h", Oid: 1, Relfilenode: 11, Storage: storageHeap, LastDDL: "ignored"},
+		{Schema: "public", Name: "h_failed", Oid: 2, Relfilenode: 22, Storage: storageHeap},
+	}
+	out := newSourceSignatures()
+	buildDestHeapSignatures(heapRels, []destHeapSize{{Oid: 1, Size: 32768}}, out)
+	// neither relfilenode (compared separately) nor DDL time are part of it
+	if out.sigs["public.h"] != "heap|32768" {
+		t.Fatalf("unexpected heap signature %q", out.sigs["public.h"])
+	}
+	if out.undetected["public.h_failed"] != detectFailed {
+		t.Fatalf("heap table without size must be marked as failed")
+	}
+
+	aoRels := []relationInfo{
+		{Schema: "public", Name: "ao", Oid: 3, Relfilenode: 33, Storage: storageAORow, LastDDL: "ignored"},
+		{Schema: "public", Name: "co", Oid: 4, Relfilenode: 44, Storage: storageAOColumn},
+		{Schema: "public", Name: "ao_failed", Oid: 5, Relfilenode: 55, Storage: storageAORow},
+	}
+	buildDestAOSignatures(aoRels, []aoStat{{Oid: 3, Modcount: 3}, {Oid: 4, Modcount: 0}}, out)
+	if out.sigs["public.ao"] != "ao_row|3" || out.sigs["public.co"] != "ao_column|0" {
+		t.Fatalf("unexpected AO signatures %v", out.sigs)
+	}
+	if out.undetected["public.ao_failed"] != detectFailed {
+		t.Fatalf("AO table without modcount must be marked as failed")
+	}
+
+	if got := destOtherSignature(relationInfo{Storage: "pax"}); got != "other|pax" {
+		t.Fatalf("unexpected signature %q", got)
 	}
 }
 
