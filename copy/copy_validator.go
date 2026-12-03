@@ -269,6 +269,14 @@ func (v *ModeValidator) validateTableMode() error {
 		utils.MustGetFlagBool(option.GLOBAL_METADATA_ONLY) {
 		return nil
 	}
+	// --incremental always truncates the destination table of a changed
+	// table, so --truncate is implied and may be omitted.
+	if flagBoolOrFalse(v.flags, option.INCREMENTAL) {
+		if utils.MustGetFlagBool(option.APPEND) || utils.MustGetFlagBool(option.SKIP_EXISTING) {
+			return &ValidationError{"Option \"incremental\" can not be used with \"append\" or \"skip-existing\""}
+		}
+		return nil
+	}
 	flags := []bool{
 		utils.MustGetFlagBool(option.TRUNCATE),
 		utils.MustGetFlagBool(option.APPEND),
@@ -497,6 +505,57 @@ func (v *CompressTypeValidator) validateCompressType() error {
 	return nil
 }
 
+// flagBoolOrFalse returns the value of a bool flag, or false if the flag is
+// not defined in the flag set.
+func flagBoolOrFalse(flags *pflag.FlagSet, name string) bool {
+	if flags == nil || flags.Lookup(name) == nil {
+		return false
+	}
+	value, err := flags.GetBool(name)
+	return err == nil && value
+}
+
+// IncrementalValidator validates the flags used together with --incremental.
+type IncrementalValidator struct {
+	*BaseValidator
+}
+
+// NewIncrementalValidator creates a new incremental validator instance
+func NewIncrementalValidator(flags *pflag.FlagSet) *IncrementalValidator {
+	return &IncrementalValidator{NewBaseValidator(flags)}
+}
+
+// Validate implements the Validator interface
+func (v *IncrementalValidator) Validate() error {
+	if !flagBoolOrFalse(v.flags, option.INCREMENTAL) {
+		if v.flags.Lookup(option.INCREMENTAL_STATE_DIR) != nil && v.flags.Changed(option.INCREMENTAL_STATE_DIR) {
+			return &ValidationError{"Option \"incremental-state-dir\" requires option \"incremental\""}
+		}
+		return nil
+	}
+
+	// --incremental only copies table data (like --data-only); the table
+	// definitions have to exist on the destination already.
+	incompatible := []string{
+		option.METADATA_ONLY,
+		option.GLOBAL_METADATA_ONLY,
+		option.WITH_GLOBAL_METADATA,
+		option.METADATA_JOBS,
+		option.APPEND,
+		option.SKIP_EXISTING,
+		option.OWNER_MAPPING_FILE,
+		option.DEST_TABLESPACE,
+		option.TABLESPACE_MAPPING_FILE,
+	}
+	for _, name := range incompatible {
+		if v.flags.Lookup(name) != nil && v.flags.Changed(name) {
+			return &ValidationError{fmt.Sprintf("The following flags may not be specified together: %s, %s",
+				option.INCREMENTAL, name)}
+		}
+	}
+	return nil
+}
+
 // ValidatorManager manages all validators
 type ValidatorManager struct {
 	validators []Validator
@@ -509,6 +568,7 @@ func NewValidatorManager(flags *pflag.FlagSet) *ValidatorManager {
 			NewDatabaseValidator(flags),
 			NewSchemaValidator(flags),
 			NewTableValidator(flags),
+			NewIncrementalValidator(flags),
 			NewModeValidator(flags),
 			NewPortValidator(flags),
 			NewFlagCombinationValidator(flags),

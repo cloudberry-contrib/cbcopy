@@ -82,8 +82,11 @@ func (tc *TableCopier) Copy() {
 		tc.cleanupAfterCopy(isSkipped, inTxn, err)
 	}()
 
-	isSkipped = tc.shouldSkipCopy()
-	if isSkipped {
+	isEmpty := tc.shouldSkipCopy()
+	// In incremental mode an emptied source table must still empty the
+	// destination table, otherwise stale rows would be left behind.
+	if isEmpty && tc.manager.incremental == nil {
+		isSkipped = true
 		return
 	}
 
@@ -92,12 +95,25 @@ func (tc *TableCopier) Copy() {
 		return
 	}
 
-	if err = tc.copyData(); err != nil {
-		return
+	if !isEmpty {
+		if err = tc.copyData(); err != nil {
+			return
+		}
+	} else {
+		gplog.Debug("[Worker %v] Source table \"%v.%v\" is empty, only truncated destination table",
+			tc.workerID, tc.srcTable.Schema, tc.srcTable.Name)
 	}
 
 	gplog.Debug("[Worker %v] Committing transaction on destination database", tc.workerID)
 	err = tc.manager.destConn.Commit(tc.workerID)
+	if err != nil {
+		return
+	}
+	inTxn = false
+
+	if tc.manager.incremental != nil {
+		tc.manager.incremental.RecordSuccess(tc.manager.destConn, tc.workerID, tc.srcTable, tc.destTable)
+	}
 }
 
 func (tc *TableCopier) prepareForCopy() (bool, error) {
@@ -224,6 +240,8 @@ type CopyManager struct {
 	fSucced             *os.File
 	fFailed             *os.File
 	fSkipped            *os.File
+	// incremental is set when --incremental is used, nil otherwise
+	incremental *IncrementalTracker
 }
 
 func NewCopyManager(src, dest, destManageConn, srcManageConn *dbconn.DBConn,

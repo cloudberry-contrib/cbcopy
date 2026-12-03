@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/apache/cloudberry-go-libs/gplog"
+	"github.com/apache/cloudberry-go-libs/operating"
 	"github.com/cloudberry-contrib/cbcopy/internal/dbconn"
 	"github.com/cloudberry-contrib/cbcopy/meta/builtin"
 	"github.com/cloudberry-contrib/cbcopy/option"
@@ -139,6 +140,8 @@ func (app *Application) SetFlagDefaults(flagSet *pflag.FlagSet) {
 	flagSet.Bool("version", false, "Print version number and exit")
 	flagSet.String(option.DATA_PORT_RANGE, "1024-65535", "The range of listening port number to choose for receiving data on dest cluster")
 	flagSet.String(option.CONNECTION_MODE, "push", "Connection mode, 'push' (source connects to dest) or 'pull' (dest connects to source)")
+	flagSet.Bool(option.INCREMENTAL, false, "Only copy tables whose data changed since the last incremental copy (implies --data-only and --truncate)")
+	flagSet.String(option.INCREMENTAL_STATE_DIR, "", "Directory of the state files used by --incremental (default: $HOME/gpAdminLogs)")
 }
 
 // doFlagValidation validates the command-line flags and performs necessary checks.
@@ -182,6 +185,21 @@ func (app *Application) doSetup() {
 
 	gplog.Debug("Starting cbcopy with arguments: [%s]", strings.Join(os.Args, " "))
 	gplog.Info("Starting copy (timestamp=%s)...", app.timestamp)
+
+	if utils.MustGetFlagBool(option.INCREMENTAL) {
+		// Like cbtransfer's increment mode, the incremental copy only
+		// synchronizes table data; the table definitions must already exist
+		// on the destination (e.g. created by a previous --metadata-only run).
+		if !utils.MustGetFlagBool(option.DATA_ONLY) {
+			gplog.Info("Option --incremental is specified, only table data will be copied (implies --data-only)")
+			err := utils.CmdFlags.Set(option.DATA_ONLY, "true")
+			gplog.FatalOnError(err)
+		}
+		if !utils.MustGetFlagBool(option.TRUNCATE) {
+			err := utils.CmdFlags.Set(option.TRUNCATE, "true")
+			gplog.FatalOnError(err)
+		}
+	}
 
 	var err error
 	config, err = option.NewOption(utils.CmdFlags)
@@ -329,6 +347,12 @@ func (app *Application) doCopy() {
 			srcTables, destTables = filterTablePairsByDestExisting(srcDbName, destDbName, srcTables, destTables, partNameMap)
 		}
 
+		var incrState *IncrementalState
+		var incrTracker *IncrementalTracker
+		if utils.MustGetFlagBool(option.INCREMENTAL) {
+			incrState, incrTracker = app.prepareIncremental(srcDbName, destDbName, srcConn, destConn, &srcTables, &destTables)
+		}
+
 		metaManager := NewMetadataManager(srcMetaConn, destMetaConn, app.queryManager, app.queryWrapper,
 			app.needGlobalMetaData(i == 0), utils.MustGetFlagBool(option.METADATA_ONLY),
 			app.timestamp, partNameMap, app.queryWrapper.FormUserTableMap(srcTables, destTables),
@@ -340,6 +364,7 @@ func (app *Application) doCopy() {
 			copyManager := NewCopyManager(srcConn, destConn, app.destManageConn, app.srcManageConn,
 				app.srcSegmentsHostInfo, app.destSegmentsHostInfo, app.timestamp,
 				app.applicationName, &app.encodingGuc, pgsd)
+			copyManager.incremental = incrTracker
 			copyManager.Copy(tablec)
 			copyManager.Close()
 		}
@@ -352,6 +377,11 @@ func (app *Application) doCopy() {
 
 		metaManager.RestorePostMetadata(srcDbName, app.timestamp)
 		metaManager.Close()
+		if incrState != nil {
+			if err := incrState.Close(); err != nil {
+				gplog.Warn("[incremental] Failed to compact incremental state file %v: %v", incrState.path, err)
+			}
+		}
 		app.queryWrapper.ResetCache()
 
 		i++
@@ -366,6 +396,42 @@ func (app *Application) doCopy() {
 	}
 
 	gplog.Info("Total elapsed time: %v", time.Since(start))
+}
+
+// prepareIncremental opens the incremental state of a database pair, captures
+// the change signatures and removes the unchanged table pairs from srcTables
+// and destTables.
+func (app *Application) prepareIncremental(srcDbName, destDbName string, srcConn, destConn *dbconn.DBConn,
+	srcTables, destTables *[]option.Table) (*IncrementalState, *IncrementalTracker) {
+	gplog.FatalOnError(CheckDuplicateDestTables(*srcTables, *destTables))
+
+	statePath := IncrementalStateFilePath(utils.MustGetFlagString(option.INCREMENTAL_STATE_DIR),
+		utils.MustGetFlagString(option.SOURCE_HOST), utils.MustGetFlagInt(option.SOURCE_PORT), srcDbName,
+		utils.MustGetFlagString(option.DEST_HOST), utils.MustGetFlagInt(option.DEST_PORT), destDbName)
+
+	state, err := OpenIncrementalState(statePath)
+	gplog.FatalOnError(err)
+	gplog.Info("[incremental] Using state file %v (%v table records)", statePath, state.Len())
+
+	tracker := NewIncrementalTracker(state, srcConn, destConn, *srcTables, *destTables)
+
+	total := len(*srcTables)
+	*srcTables, *destTables = tracker.Filter(*srcTables, *destTables)
+	unchanged := tracker.Unchanged()
+
+	gplog.Info("[incremental] Database \"%v\" => \"%v\": %v of %v tables changed or never copied, %v tables unchanged and skipped",
+		srcDbName, destDbName, len(*srcTables), total, len(unchanged))
+
+	if len(unchanged) > 0 {
+		currentUser, _ := operating.System.CurrentUser()
+		f := utils.OpenDataFile(fmt.Sprintf("%s/gpAdminLogs/%v_%v", currentUser.HomeDir, UnchangedFileName, app.timestamp))
+		for _, pair := range unchanged {
+			utils.WriteDataFile(f, srcDbName+"."+pair+"\n")
+		}
+		utils.CloseDataFile(f)
+	}
+
+	return state, tracker
 }
 
 func (app *Application) doTeardown() {
