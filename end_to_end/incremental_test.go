@@ -238,6 +238,76 @@ var _ = Describe("--incremental migration tests", func() {
 		Expect(secondValue).ToNot(Equal(firstValue))
 		Expect(dbconn.MustSelectString(destTestConn, seqQuery)).To(Equal(secondValue))
 	})
+
+	It("synchronizes the sequences of schemas without copied tables", func() {
+		srcTestConn := testutils.SetupTestDbConn("source_db")
+		destTestConn := testutils.SetupTestDbConn("target_db")
+		stateDir, err := os.MkdirTemp("", "cbcopy_incremental")
+		Expect(err).ToNot(HaveOccurred())
+		defer func() {
+			for _, s := range []string{"inc_tbl", "inc_cnt"} {
+				testhelper.AssertQueryRuns(srcTestConn, "DROP SCHEMA IF EXISTS "+s+" CASCADE")
+			}
+			for _, s := range []string{"inc_tbl", "inc_cnt", "inc_tbl_d", "inc_cnt_d"} {
+				testhelper.AssertQueryRuns(destTestConn, "DROP SCHEMA IF EXISTS "+s+" CASCADE")
+			}
+			srcTestConn.Close()
+			destTestConn.Close()
+			os.RemoveAll(stateDir)
+		}()
+
+		// inc_cnt contains only a sequence, no table
+		for _, c := range []*dbconn.DBConn{srcTestConn, destTestConn} {
+			testhelper.AssertQueryRuns(c, "CREATE SCHEMA inc_tbl")
+			testhelper.AssertQueryRuns(c, "CREATE TABLE inc_tbl.t (i int)")
+			testhelper.AssertQueryRuns(c, "CREATE SCHEMA inc_cnt")
+			testhelper.AssertQueryRuns(c, "CREATE SEQUENCE inc_cnt.ticket_seq")
+		}
+		// destination schemas of the --schema run
+		testhelper.AssertQueryRuns(destTestConn, "CREATE SCHEMA inc_tbl_d")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE TABLE inc_tbl_d.t (i int)")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE SCHEMA inc_cnt_d")
+		testhelper.AssertQueryRuns(destTestConn, "CREATE SEQUENCE inc_cnt_d.ticket_seq")
+		testhelper.AssertQueryRuns(srcTestConn, "INSERT INTO inc_tbl.t SELECT generate_series(1,100)")
+
+		runIncremental := func(args ...string) string {
+			args = append([]string{
+				"--source-host", sourceConn.Host,
+				"--source-port", strconv.Itoa(sourceConn.Port),
+				"--source-user", sourceConn.User,
+				"--dest-host", destConn.Host,
+				"--dest-port", strconv.Itoa(destConn.Port),
+				"--dest-user", destConn.User,
+				"--incremental",
+				"--incremental-state-dir", stateDir}, args...)
+			return string(cbcopy(cbcopyPath, args...))
+		}
+		seqQuery := func(schema string) string {
+			return "SELECT last_value::text || ',' || is_called::text AS string FROM " + schema + ".ticket_seq"
+		}
+		advance := func(n int) string {
+			testhelper.AssertQueryRuns(srcTestConn,
+				"SELECT nextval('inc_cnt.ticket_seq') FROM generate_series(1,"+strconv.Itoa(n)+")")
+			return dbconn.MustSelectString(srcTestConn, seqQuery("inc_cnt"))
+		}
+
+		// --dbname: all sequences of the database
+		srcValue := advance(5)
+		output := runIncremental("--dbname", "source_db", "--dest-dbname", "target_db")
+		Expect(output).ToNot(ContainSubstring("don't exist on the destination database"))
+		Expect(dbconn.MustSelectString(destTestConn, seqQuery("inc_cnt"))).To(Equal(srcValue))
+		assertDataRestored(destTestConn, map[string]int{"inc_tbl.t": 100})
+
+		// --schema with --dest-schema: the sequences of the selected schemas,
+		// mapped to their destination schemas
+		srcValue = advance(7)
+		output = runIncremental(
+			"--schema", "source_db.inc_tbl,source_db.inc_cnt",
+			"--dest-schema", "target_db.inc_tbl_d,target_db.inc_cnt_d")
+		Expect(output).ToNot(ContainSubstring("don't exist on the destination database"))
+		Expect(dbconn.MustSelectString(destTestConn, seqQuery("inc_cnt_d"))).To(Equal(srcValue))
+		assertDataRestored(destTestConn, map[string]int{"inc_tbl_d.t": 100})
+	})
 })
 
 func destRelfilenode(conn *dbconn.DBConn, table string) string {
