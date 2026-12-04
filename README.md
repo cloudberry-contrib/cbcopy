@@ -266,7 +266,8 @@ How it works:
   does not drop or truncate them).
 - After the data copy, the values of the sequences are synchronized: the
   sequences owned by or used in column defaults of the copied tables, and in
-  `--full`/`--dbname`/`--schema` mode all sequences of the copied schemas.
+  `--full`/`--dbname` mode all sequences of the database, in `--schema` mode
+  all sequences of the selected schemas (also of schemas without tables).
   Each sequence is set to the current value of its source sequence. A
   sequence that is missing on the destination or can't be synchronized is
   logged as an error and makes cbcopy exit with a non-zero code.

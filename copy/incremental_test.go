@@ -512,7 +512,7 @@ func TestMapSequencePairs(t *testing.T) {
 	tableSeqs = append(tableSeqs, tableSequence{TableSchema: "public", TableName: "p", SeqSchema: "public", SeqName: "p_id_seq"})
 	leafToRoot := map[string]string{"public.p_1": "public.p"}
 
-	got := mapSequencePairs(tableSeqs, nil, src, dst, leafToRoot)
+	got := mapSequencePairs(tableSeqs, nil, src, dst, leafToRoot, sequenceScope{})
 	want := []sequencePair{
 		{"ext.ext_seq", "ext.ext_seq"},
 		{"public.a_id_seq", "public.a_id_seq"},
@@ -525,10 +525,32 @@ func TestMapSequencePairs(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 
-	// schema sequences (non-table modes): only those of copied schemas
-	schemaSeqs := []schemaSequence{{Schema: "public", Name: "standalone"}, {Schema: "s1", Name: "x"}, {Schema: "ext", Name: "y"}}
-	got = mapSequencePairs(nil, schemaSeqs, src, dst, nil)
-	want = []sequencePair{{"public.standalone", "public.standalone"}, {"s1.x", "d1.x"}}
+	schemaSeqs := []schemaSequence{{Schema: "public", Name: "standalone"}, {Schema: "s1", Name: "x"},
+		{Schema: "ext", Name: "y"}, {Schema: "counters", Name: "ticket_seq"}}
+
+	// --full/--dbname: all sequences, also of schemas without copied tables
+	got = mapSequencePairs(nil, schemaSeqs, src, dst, nil, sequenceScope{allSchemas: true})
+	want = []sequencePair{{"counters.ticket_seq", "counters.ticket_seq"}, {"ext.y", "ext.y"},
+		{"public.standalone", "public.standalone"}, {"s1.x", "d1.x"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// --schema: the sequences of the selected schemas, also of a schema
+	// without copied tables, mapped by the options
+	scope := sequenceScope{schemas: map[string]string{"public": "public", "s1": "d1", "counters": "dc"}}
+	got = mapSequencePairs(nil, schemaSeqs, src, dst, nil, scope)
+	want = []sequencePair{{"counters.ticket_seq", "dc.ticket_seq"}, {"public.standalone", "public.standalone"},
+		{"s1.x", "d1.x"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// a table sequence in a selected schema without copied tables follows the
+	// schema mapping of the options
+	tableSeqs = []tableSequence{{TableSchema: "public", TableName: "a", SeqSchema: "counters", SeqName: "a_seq"}}
+	got = mapSequencePairs(tableSeqs, nil, src, dst, nil, scope)
+	want = []sequencePair{{"counters.a_seq", "dc.a_seq"}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

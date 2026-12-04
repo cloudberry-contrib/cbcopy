@@ -24,15 +24,17 @@ would get duplicate keys.
 The synchronized sequences are:
   * sequences owned by a column (SERIAL, OWNED BY, identity columns) or used
     in a column default of a copied table, in every copy mode;
-  * in --full, --dbname and --schema mode additionally all other sequences of
-    the copied schemas.
+  * in --full and --dbname mode additionally all other sequences of the
+    database, in --schema mode all other sequences of the selected schemas,
+    also of the schemas that contain no copied table.
 
 A sequence that belongs to the root of a partitioned table belongs to all its
 copied leaves. The destination sequence has the same name; its schema is the
 schema of the destination table if the sequence is in the schema of its source
 table,
-otherwise the destination schema of the sequence's schema (as derived from the
-copied tables), or the same schema if there is none.
+otherwise the destination schema of the sequence's schema (as selected with
+--dest-schema or --schema-mapping-file, or derived from the copied tables), or
+the same schema if there is none.
 */
 
 const incrementalSequenceBatchSize = 100
@@ -61,12 +63,50 @@ type schemaSequence struct {
 const userSchemaFilter = `n.nspname NOT IN ('gpexpand', 'pg_bitmapindex', 'information_schema', 'gp_toolkit', 'pg_catalog', 'pg_aoseg', 'pg_toast', 'pg_ext_aux')
 		AND n.nspname NOT LIKE 'pg_temp_%'`
 
+// sequenceScope selects the sequences that are synchronized in addition to the
+// sequences of the copied tables. The zero value (--include-table mode) selects
+// none.
+type sequenceScope struct {
+	// allSchemas selects the sequences of all user schemas (--full, --dbname).
+	allSchemas bool
+	// schemas maps the selected source schemas to their destination schemas
+	// (--schema, --schema-mapping-file), as quoted identifiers.
+	schemas map[string]string
+}
+
+func (s sequenceScope) empty() bool {
+	return !s.allSchemas && len(s.schemas) == 0
+}
+
+// incrementalSequenceScope returns the sequence scope of the copy mode. The
+// schema names of the options are quoted with conn.
+func incrementalSequenceScope(conn *dbconn.DBConn) sequenceScope {
+	switch config.GetCopyMode() {
+	case option.CopyModeTable:
+		return sequenceScope{}
+	case option.CopyModeSchema:
+		srcSchemas := config.GetSourceSchemas()
+		destSchemas := config.GetDestSchemas()
+		schemas := make(map[string]string, len(srcSchemas))
+		for i, s := range srcSchemas {
+			d := s.Schema
+			if i < len(destSchemas) {
+				d = destSchemas[i].Schema
+			}
+			schemas[utils.QuoteIdent(conn, s.Schema)] = utils.QuoteIdent(conn, d)
+		}
+		return sequenceScope{schemas: schemas}
+	default:
+		return sequenceScope{allSchemas: true}
+	}
+}
+
 // collectSequencePairs returns the sequences to synchronize for the copied
 // table pairs src/dst. leafToRoot maps the FQN of a partition leaf to the FQN
-// of its root on the source. Unless tableMode is set, all sequences of the
-// copied schemas are included as well.
+// of its root on the source. The sequences selected by scope are included as
+// well, also those of schemas that contain no copied table.
 func collectSequencePairs(conn *dbconn.DBConn, src, dst []option.Table, leafToRoot map[string]string,
-	tableMode bool) ([]sequencePair, error) {
+	scope sequenceScope) ([]sequencePair, error) {
 	query := `
 	SELECT quote_ident(tn.nspname) AS tableschema, quote_ident(t.relname) AS tablename,
 		quote_ident(sn.nspname) AS seqschema, quote_ident(s.relname) AS seqname
@@ -92,7 +132,7 @@ func collectSequencePairs(conn *dbconn.DBConn, src, dst []option.Table, leafToRo
 	}
 
 	schemaSeqs := make([]schemaSequence, 0)
-	if !tableMode {
+	if !scope.empty() {
 		query = `
 		SELECT quote_ident(n.nspname) AS schema, quote_ident(c.relname) AS name
 		FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid
@@ -103,15 +143,20 @@ func collectSequencePairs(conn *dbconn.DBConn, src, dst []option.Table, leafToRo
 		}
 	}
 
-	return mapSequencePairs(tableSeqs, schemaSeqs, src, dst, leafToRoot), nil
+	return mapSequencePairs(tableSeqs, schemaSeqs, src, dst, leafToRoot, scope), nil
 }
 
 // mapSequencePairs maps the sequences of the copied tables and the sequences
-// of the copied schemas to their destination sequences.
+// selected by scope to their destination sequences.
 func mapSequencePairs(tableSeqs []tableSequence, schemaSeqs []schemaSequence, src, dst []option.Table,
-	leafToRoot map[string]string) []sequencePair {
+	leafToRoot map[string]string, scope sequenceScope) []sequencePair {
 	destOfTable := make(map[string]option.Table, len(src))
-	schemaMap := make(map[string]string)
+	// The schema mapping of the options takes precedence over the mapping
+	// derived from the copied tables.
+	schemaMap := make(map[string]string, len(scope.schemas))
+	for s, d := range scope.schemas {
+		schemaMap[s] = d
+	}
 	for i := range src {
 		destOfTable[src[i].Schema+"."+src[i].Name] = dst[i]
 		if _, ok := schemaMap[src[i].Schema]; !ok {
@@ -156,6 +201,8 @@ func mapSequencePairs(tableSeqs []tableSequence, schemaSeqs []schemaSequence, sr
 	for _, s := range schemaSeqs {
 		if m, ok := schemaMap[s.Schema]; ok {
 			add(sequencePair{Src: s.Schema + "." + s.Name, Dest: m + "." + s.Name})
+		} else if scope.allSchemas {
+			add(sequencePair{Src: s.Schema + "." + s.Name, Dest: s.Schema + "." + s.Name})
 		}
 	}
 

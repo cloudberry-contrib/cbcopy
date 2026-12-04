@@ -445,7 +445,7 @@ func (app *Application) prepareIncremental(srcDbName, destDbName string, srcConn
 		leafToRoot[l.LeafName] = l.RootName
 	}
 	tracker.sequences, err = collectSequencePairs(srcConn, *srcTables, *destTables, leafToRoot,
-		config.GetCopyMode() == option.CopyModeTable)
+		incrementalSequenceScope(srcConn))
 	if err != nil {
 		gplog.Error("[incremental] Failed to get the sequences of the source database: %v, sequence values are not synchronized", err)
 	}
