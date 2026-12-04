@@ -78,3 +78,26 @@ func TestValidateTableMode(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateTableModeWithIncremental(t *testing.T) {
+	cases := []struct {
+		name    string
+		set     map[string]string
+		wantErr bool
+	}{
+		{"incremental implies truncate", map[string]string{option.INCREMENTAL: "true"}, false},
+		{"incremental with truncate", map[string]string{option.INCREMENTAL: "true", option.TRUNCATE: "true"}, false},
+		{"incremental with append", map[string]string{option.INCREMENTAL: "true", option.APPEND: "true"}, true},
+		{"incremental with skip-existing", map[string]string{option.INCREMENTAL: "true", option.SKIP_EXISTING: "true"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := newIncrementalFlags(tc.set)
+			utils.SetCmdFlags(flags)
+			err := NewModeValidator(flags).validateTableMode()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("wantErr=%v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}

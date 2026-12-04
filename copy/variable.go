@@ -19,6 +19,7 @@ const (
 	CopySuccedFileName = "cbcopy_succeed"
 	FailedFileName     = "cbcopy_failed"
 	SkippedFileName    = "cbcopy_skipped"
+	UnchangedFileName  = "cbcopy_unchanged"
 )
 
 const (

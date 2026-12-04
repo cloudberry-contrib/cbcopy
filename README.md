@@ -182,11 +182,105 @@ cbcopy supports seven migration modes.
 
 ### Data Loading Modes
 cbcopy supports three data loading modes; exactly one must be specified
-(except in `--metadata-only` / `--global-metadata-only` mode):
+(except in `--metadata-only` / `--global-metadata-only` mode, and with
+`--incremental`, which implies `--truncate`, see [Incremental Copy](#incremental-copy)):
 
 - `--append` - Insert the migrated records into the table directly, regardless of the existing records.
 - `--truncate` - First, clear the existing records in the table, and then insert the migrated records into the table.
 - `--skip-existing` - Skip copying a table from the source database if a table with the same fully qualified name already exists in the destination database. Aligned with gpcopy's option of the same name. The existence check is by FQN only; column definitions are not compared. For partitioned tables the check is by root-table FQN, so the entire partition tree is skipped when the root exists.
+
+### Incremental Copy
+`--incremental` copies only the tables whose data changed since the last
+incremental copy of the same source/destination database pair. It is meant for
+migrations where the same database is synchronized repeatedly before the final
+cut-over (equivalent to the `--increment` mode of cbtransfer):
+
+```bash
+# 1. create the table definitions on the destination once
+cbcopy --dbname=db1 --dest-dbname=db1 --metadata-only ...
+# 2. run as often as needed; the first run copies all tables, later runs only
+#    the tables that changed
+cbcopy --dbname=db1 --dest-dbname=db1 --incremental ...
+# 3. stop writes on the source and run a final incremental copy
+```
+
+How it works:
+
+- Only table data is copied (`--data-only` and `--truncate` are implied); the
+  tables must already exist on the destination. A changed table is always
+  copied in full: the destination table is truncated and reloaded. An emptied
+  source table empties the destination table.
+- Before copying, cbcopy captures a change signature of every source table:
+  - heap tables: size and modification time of all data files of the table on
+    every segment (cbcopy executes `CHECKPOINT` on the source first so that
+    committed changes reach the data files);
+  - append-optimized row/column tables: the sum of `modcount` of all segment
+    files;
+
+  plus, for both, the time of the last `CREATE`/`ALTER`/`TRUNCATE`, so that a
+  DDL that changes the content without rewriting the table (e.g.
+  `ADD COLUMN ... DEFAULT`) is detected as well.
+
+  Tables with other storage types (or whose signature can't be determined)
+  are always copied, as are unlogged heap tables (`CHECKPOINT` does not
+  flush their buffers). Heap tables need GPDB 6 or later, or Cloudberry.
+  cbcopy logs how many tables have a signature and why the others don't. If
+  the signature of a table can't be captured because of an error (e.g.
+  missing privileges), the table is copied and a warning is logged; with
+  `--incremental-strict` cbcopy fails instead, before copying the tables of
+  that database (databases processed earlier in the same run are already copied).
+- A table is skipped only if its signature and the state of its destination
+  table are the same as recorded after its last successful copy. cbcopy logs
+  a warning listing the destination tables that were changed. The
+  destination state consists of:
+  - the relfilenode, so a destination table that was truncated or recreated
+    is copied again;
+  - for append-optimized row/column tables, the sum of `modcount`, so any
+    `INSERT`/`UPDATE`/`DELETE` on the destination table is detected;
+  - for heap tables, the table size. This only detects changes that grow the
+    table: a `DELETE`, or an `INSERT`/`UPDATE` that fits into the free space
+    of the existing pages, is **not** detected. Don't write to the
+    destination tables between incremental runs.
+
+  A destination table whose state can't be determined is copied (or makes
+  cbcopy fail with `--incremental-strict`). State files written by an earlier
+  version have no destination state, so all tables are copied once.
+- The state is kept per source/destination database pair in
+  `$HOME/gpAdminLogs/cbcopy_incremental_<src host>_<src port>_<src db>_to_<dest host>_<dest port>_<dest db>.state`
+  (use `--incremental-state-dir` to choose another directory). A table is
+  recorded as soon as it has been copied, so an interrupted run does not copy
+  the finished tables again. Delete the state file (or a line in it) to force
+  a full copy (of a table). The state file is locked (`<state file>.lock`)
+  while cbcopy runs, so concurrent incremental copies of the same database
+  pair are rejected.
+- Every source table must be copied into a different destination table;
+  `--incremental` fails if several source tables map to the same destination
+  table (e.g. via `--dest-table`), because copying one of them would truncate
+  the rows of the others.
+- The skipped tables are listed in `$HOME/gpAdminLogs/cbcopy_unchanged_$timestamp`.
+- Since only data is copied, new source tables must be created on the
+  destination first (e.g. with `--metadata-only`); cbcopy warns about
+  destination tables that don't exist before it starts copying. Source tables
+  copied by an earlier run that no longer exist are reported as well, because
+  their destination tables still contain the data of the last copy (cbcopy
+  does not drop or truncate them).
+- After the data copy, the values of the sequences are synchronized: the
+  sequences owned by or used in column defaults of the copied tables, and in
+  `--full`/`--dbname` mode all sequences of the database, in `--schema` mode
+  all sequences of the selected schemas (also of schemas without tables).
+  Each sequence is set to the current value of its source sequence. A
+  sequence that is missing on the destination or can't be synchronized is
+  logged as an error and makes cbcopy exit with a non-zero code.
+- Tables written by a concurrent transaction while the signatures are captured
+  are copied, and copied again in the next run. A heap table may also be
+  copied one extra time after a change, because reading it sets hint bits
+  that are written back to its data files later. Neither affects correctness,
+  but the final run should be done after writes on the source have stopped.
+- `--incremental` requires superuser privileges on the source cluster
+  (`CHECKPOINT`, `pg_stat_file`) and can't be combined with `--append`,
+  `--skip-existing`, `--metadata-only`, `--global-metadata-only`,
+  `--with-global-metadata`, `--metadata-jobs` or the tablespace/owner mapping
+  options.
 
 ### Object dependencies
 
@@ -348,6 +442,9 @@ Flags:
       --help                             Print help info and exit
       --include-table strings            Copy only the specified table(s), separated by commas, in the format database.schema.table
       --include-table-file string        Copy only the specified table(s) listed in the file, The line format is "dbname.schema.table"
+      --incremental                      Only copy tables whose data changed since the last incremental copy (implies --data-only and --truncate)
+      --incremental-state-dir string     Directory of the state files used by --incremental (default: $HOME/gpAdminLogs)
+      --incremental-strict               With --incremental, fail if the change signature of a table can't be captured because of an error, instead of copying the table
       --metadata-jobs int                The maximum number of metadata restore tasks, valid values are between 1 and 512 (default 2)
       --metadata-only                    Only copy metadata, do not copy data
       --on-segment-threshold int         Copy between Coordinators directly, if the table has smaller or same number of rows (default 1000000)

@@ -53,6 +53,9 @@ const (
 	VERBOSE                 = "verbose"
 	DATA_PORT_RANGE         = "data-port-range"
 	CONNECTION_MODE         = "connection-mode"
+	INCREMENTAL             = "incremental"
+	INCREMENTAL_STATE_DIR   = "incremental-state-dir"
+	INCREMENTAL_STRICT      = "incremental-strict"
 )
 
 const (
